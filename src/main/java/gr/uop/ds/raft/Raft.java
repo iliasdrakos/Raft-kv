@@ -29,6 +29,9 @@ import io.grpc.ServerInterceptors;
  */
 public class Raft {
 
+    // kept in a field because java.util.logging forgets the level of a logger nobody holds
+    private static final java.util.logging.Logger GRPC_LOG = java.util.logging.Logger.getLogger("io.grpc");
+
     /**
      * The gRPC server starts BEFORE node.start(): as soon as our timers run we may send
      * or receive RPCs, so we must already be able to answer our peers.
@@ -39,6 +42,10 @@ public class Raft {
         // In Docker a restarted container is missing from DNS for a moment
         // It must run before the first lookup, because the JVM reads it once.
         java.security.Security.setProperty("networkaddress.cache.negative.ttl", "0");
+        // In Docker the containers start together so a peer may not be in DNS yet
+        // and gRPC prints a WARNING with a long stack trace for it, then finds it by itself
+        // Spring hides these only after it starts, so we hide them from the start
+        GRPC_LOG.setLevel(java.util.logging.Level.SEVERE);
 
         Map<String, String> cluster = ClusterConfig.load();        
         String nodeId = args.length > 0 ? args[0] : "node1";
@@ -65,7 +72,7 @@ public class Raft {
         String cliClientId = nodeId + "-cli-" + System.currentTimeMillis(); // one session per CLI run
         long cliSeq = 0;
         String lastCmd = null; // the last PUT/DEL/INCR, for RETRY
-        while ((line = in.readLine()) != null) {
+        while ((line = readCommand(in, nodeId)) != null) {
             line = line.trim();
             if (line.isEmpty()) continue;
 
@@ -171,6 +178,19 @@ public class Raft {
             }
         }
         server.awaitTermination();
+    }
+
+    // A line from the terminal, or null when there is no more input
+    // In Git Bash on Windows the java cannot read the pipe of cluster.sh and gets "Access is denied"
+    // then the node keeps running without a terminal and takes its commands from the dashboard
+    private static String readCommand(BufferedReader in, String nodeId) {
+        try {
+            return in.readLine();
+        } catch (java.io.IOException e) {
+            System.out.println("[" + nodeId + "] no terminal input (" + e.getMessage()
+                    + "), the node keeps running, send commands from the dashboard");
+            return null;
+        }
     }
 
     // FAULT [isolate [seconds] | drop <percent> | delay <ms> | off]
