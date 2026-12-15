@@ -8,6 +8,14 @@
 #   docker compose down [-v]          remove the containers (-v: and the data of every node)
 #
 # Another file: CONF=cluster7.docker.conf ./docker.sh
+#
+# The log.bin of a node, to test the CRC (after docker compose up -d --build):
+#   ./docker.sh entries <name>      every entry of the node's log.bin and if its CRC is right
+#   ./docker.sh damage <name> <n|last>
+#                                   stop the node and change one bit of entry n (or of the last one);
+#                                   then docker compose start <name> shows what the node does with it
+#   ./docker.sh reset-log <name>    stop the node and move its log.bin to log.bin.damaged; it starts
+#                                   with an empty log and gets every entry again from the leader
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -18,6 +26,7 @@ YML=docker-compose.yml
 # the file without comments and blank lines; the nodes themselves check it properly
 members() { sed 's/#.*//' "$CONF" | tr -d '\r' | awk 'NF == 4'; }   # tr: a file saved on Windows
 names()   { members | awk '{ print $1 }'; }
+known()   { names | grep -qx -- "$1"; }
 url_of()  { members | awk -v n="$1" '$1 == n { print "http://127.0.0.1:" $4 }'; }
 
 # docker-compose.yml: the common part once, then one service and one volume per node of the file
@@ -77,4 +86,43 @@ EOF
   echo "$YML: $(names | wc -l | tr -d ' ') nodes from $CONF"
 }
 
-gen
+# runs a program in a new container of the raft-kv image, with the volume of the node at /app/data,
+# so it works while the node is stopped; no network, it only reads and writes the file
+on_disk_of() {
+  local name=$1 entrypoint=$2; shift 2
+  known "$name" || { echo "$name is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
+  docker volume inspect "raft-kv_$name-data" >/dev/null 2>&1 \
+    || { echo "no volume raft-kv_$name-data yet: docker compose up -d --build"; exit 1; }
+  # MSYS_NO_PATHCONV: Git Bash on Windows must not turn /app/data into a Windows path
+  MSYS_NO_PATHCONV=1 docker run --rm --network none -v "raft-kv_$name-data:/app/data" \
+    --entrypoint "$entrypoint" raft-kv "$@"
+}
+
+logtool() {   # logtool show|damage <name> [entry]: gr.uop.ds.raft.LogTool on the log.bin of the node
+  local what=$1 name=$2; shift 2
+  on_disk_of "$name" java -cp "classes:lib/*" gr.uop.ds.raft.LogTool "$what" "data/$name/log.bin" "$@"
+}
+
+case "${1:-}" in
+  "")
+    gen ;;
+  entries)
+    [ -n "${2:-}" ] || { echo "usage: ./docker.sh entries <name>"; exit 1; }
+    logtool show "$2" ;;
+  damage)
+    [ $# -ge 3 ] || { echo "usage: ./docker.sh damage <name> <entry number|last>"; exit 1; }
+    known "$2" || { echo "$2 is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
+    docker compose stop "$2"   # it reads log.bin only when it starts, and it could write over our change
+    logtool damage "$2" "$3"
+    echo
+    echo "now start it and look at its log:  docker compose start $2   and   docker compose logs --tail 20 $2" ;;
+  reset-log)
+    [ -n "${2:-}" ] || { echo "usage: ./docker.sh reset-log <name>"; exit 1; }
+    known "$2" || { echo "$2 is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
+    docker compose stop "$2"
+    # safe only while the other nodes have the entries; state.txt stays, so the node keeps its term and vote
+    on_disk_of "$2" sh -c 'if [ -f "$1" ]; then mv "$1" "$1.damaged" && echo "$1 is now log.bin.damaged"; else echo "no $1"; fi' _ "data/$2/log.bin"
+    echo "docker compose start $2" ;;
+  *)
+    echo "usage: ./docker.sh   or   ./docker.sh entries|damage|reset-log <name> ..."; exit 1 ;;
+esac

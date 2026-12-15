@@ -16,6 +16,14 @@
 #   ./cluster.sh clean              stop every node and delete data/ and logs/: a brand new cluster
 #   ./cluster.sh build              only compile (mvn compile and the classpath file), start nothing
 #
+# The log.bin of a node, to test the CRC:
+#   ./cluster.sh entries <name>     every entry of data/<name>/log.bin and if its CRC is right
+#   ./cluster.sh damage <name> <n|last>
+#                                   stop the node and change one bit of entry n (or of the last one);
+#                                   then ./cluster.sh start <name> shows what the node does with it
+#   ./cluster.sh reset-log <name>   stop the node and move its log.bin to log.bin.damaged; it starts
+#                                   with an empty log and gets every entry again from the leader
+#
 # Extra settings:
 #   CONF=cluster7.conf ./cluster.sh start                 another cluster file
 #   RAFT_OPTS="-Draft.heartbeat=100 -Draft.prevote=false" ./cluster.sh start
@@ -133,6 +141,13 @@ answer() {
   [ "$printed" -gt 0 ] || echo "(no answer yet: ./cluster.sh logs $name)"
 }
 
+logtool() {   # logtool show|damage <name> [entry]: gr.uop.ds.raft.LogTool on the log.bin of the node
+  local what=$1 name=$2; shift 2
+  known "$name" || { echo "$name is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
+  [ -f "$STATE/cp.txt" ] && [ -f target/classes/gr/uop/ds/raft/LogTool.class ] || build
+  java -cp "target/classes$SEP$(cat "$STATE/cp.txt")" gr.uop.ds.raft.LogTool "$what" "data/$name/log.bin" "$@"
+}
+
 wait_up() {   # until every node answers on its HTTP port; at most ~40 s
   local n up name
   n=$(names | wc -l)
@@ -195,6 +210,27 @@ case "${1:-}" in
   build)
     build
     echo "build OK" ;;
+  entries)
+    [ -n "${2:-}" ] || usage
+    logtool show "$2" ;;
+  damage)
+    [ $# -ge 3 ] || usage
+    known "$2" || { echo "$2 is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
+    stop_node "$2"          # it reads log.bin only when it starts, and it could write over our change
+    logtool damage "$2" "$3"
+    echo
+    echo "now start it and look at its log:  ./cluster.sh start $2   and   ./cluster.sh logs $2" ;;
+  reset-log)
+    [ -n "${2:-}" ] || usage
+    known "$2" || { echo "$2 is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
+    stop_node "$2"
+    # safe only while the other nodes have the entries; state.txt stays, so the node keeps its term and vote
+    if [ -f "data/$2/log.bin" ]; then
+      mv "data/$2/log.bin" "data/$2/log.bin.damaged"
+      echo "data/$2/log.bin is now log.bin.damaged:  ./cluster.sh start $2"
+    else
+      echo "data/$2 has no log.bin"
+    fi ;;
   *) usage ;;
 esac
  

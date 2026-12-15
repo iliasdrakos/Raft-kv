@@ -835,6 +835,14 @@ public class RaftNode {
 
         } else {
             long oldNext = nextIndex.get(peer);
+            long lost = resp.getConflictIndex();
+            if (lost > 0 && lost <= matchIndex.get(peer)) {
+                // the follower no longer has entries it confirmed before, for example its log.bin was damaged or moved away
+                // Raft expects a disk that keeps what it wrote, so we warn, forget what it confirmed and send the entries again
+                print(REPL, "WARNING " + peer + " lost entries it had confirmed (matchIndex " + matchIndex.get(peer)
+                        + ", now it asks for entries from " + lost + "), we send them again");
+                matchIndex.put(peer, lost - 1);
+            }
             // step back to the prevLogIndex of this request, but never below what the follower already confirmed
             long target = Math.min(oldNext, req.getPrevLogIndex());
             long hint = resp.getConflictIndex();

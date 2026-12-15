@@ -40,7 +40,8 @@
 | **Docker Compose**: κάθε κόμβος σε δικό του container, με δικό του volume για τα δεδομένα | Ολοκληρώθηκε |
 | Διαμέριση δικτύου στο Docker | Ολοκληρώθηκε |
 | Διαμέριση που φαίνεται ολόκληρη στο dashboard, και διακοπές ανά σύνδεση | Ολοκληρώθηκε |
-| Integration tests, CRC στο `log.bin` | Επόμενο |
+| **CRC32C** σε κάθε εγγραφή του `log.bin`: ένα μισογραμμένο τέλος κόβεται, μια αλλοιωμένη εγγραφή πιο μέσα σταματά τον κόμβο | Ολοκληρώθηκε |
+| Integration tests: cluster 3 κόμβων σε ένα JVM (εκλογή, πτώση leader, διαμέριση, restart) | Ολοκληρώθηκε |
 | Snapshots / log compaction, benchmarks 3/5/7 κόμβων | Προγραμματισμένο |
 
 ---
@@ -151,7 +152,8 @@ raft-kv/
 │   ├── RaftServiceImpl.java             δέχεται τα RPC και τα προωθεί στον RaftNode
 │   ├── RaftNode.java                    ο αλγόριθμος: εκλογές, Pre-Vote, CheckQuorum, replication, commit, ReadIndex
 │   ├── RaftLog.java                     το log και οι κανόνες του (consistency check, συγκρούσεις)
-│   ├── LogStorage.java                  αποθήκευση του log στον δίσκο (log.bin)
+│   ├── LogStorage.java                  αποθήκευση του log στον δίσκο (log.bin, με CRC32C ανά εγγραφή)
+│   ├── LogTool.java                     δείχνει τις εγγραφές του log.bin και αλλάζει ένα bit, για δοκιμή του CRC
 │   ├── PersistentState.java             αποθήκευση currentTerm / votedFor (tmp + fsync + atomic move)
 │   ├── KvStore.java                     η state machine: key-value store με client sessions
 │   ├── FaultInjector.java               fault injection σε επίπεδο gRPC (isolate, drop, delay, noreply)
@@ -165,8 +167,10 @@ raft-kv/
 ├── src/main/resources/static/sw.js           κρατά αντίγραφο της σελίδας στον browser
 └── src/test/java/gr/uop/ds/raft/
     ├── RaftLogTest.java                 14 tests
-    ├── KvStoreTest.java                 6 tests
-    └── LogStorageTest.java              3 tests
+    ├── KvStoreTest.java                 15 tests
+    ├── LogStorageTest.java              9 tests
+    ├── LinearizabilityCheckerTest.java  12 tests
+    └── RaftClusterTest.java             7 integration tests
 ```
 
 Κάθε κόμβος κρατά την κατάστασή του στο `data/<όνομα>/` (`state.txt`, `log.bin`). Για καθαρή εκκίνηση: `./cluster.sh clean` (σβήνει `data/` και `logs/`).
@@ -281,7 +285,6 @@ docker compose up -d --build
 | `release version 21 not supported` ή `invalid target release: 21` | το Maven τρέχει με παλιότερη Java | `JAVA_HOME` στο JDK 21, έλεγχος με `mvn -v` |
 | `port is already allocated` ή `Address already in use` | τρέχει ήδη ένα cluster (π.χ. `cluster.sh` και Docker μαζί) | `./cluster.sh stop` ή `docker compose down` |
 | `Cannot connect to the Docker daemon` | ο daemon δεν τρέχει | Linux: `sudo systemctl start docker`. Windows και macOS: άνοιξε το Docker Desktop |
-| `WARNING ... Failed to resolve name` στην εκκίνηση του Docker | τα containers ξεκινούν μαζί, και ένα όνομα υπάρχει στο DNS μόνο όταν ξεκινήσει το container του | τίποτα: σβήνει σε λίγα δευτερόλεπτα |
 | `network raft-kv_default not found` στο `partition.sh` | `docker-compose.yml` από παλιότερη έκδοση | `./docker.sh` και `docker compose up -d` |
 | το VS Code δείχνει σφάλματα, ενώ το `mvn compile` περνά | ο Java Language Server κράτησε παλιά κατάσταση | `mvn compile` μία φορά, μετά Command Palette → *Java: Clean Java Language Server Workspace* |
 | το dashboard δείχνει την παλιά σελίδα μετά από `--build` | η ανοιχτή καρτέλα τρέχει τον κώδικα που φόρτωσε | F5 |
@@ -326,6 +329,9 @@ korinthos   127.0.0.1   50055   8085
 | `./cluster.sh logs [όνομα]` | Παρακολούθηση των logs όλων ή ενός κόμβου |
 | `./cluster.sh clean` | Σταματά τους κόμβους και σβήνει `data/` και `logs/`: εντελώς νέο cluster |
 | `./cluster.sh build` | Μόνο compile (`mvn compile` και η λίστα με τα jars). Δεν ξεκινά κόμβους. |
+| `./cluster.sh entries <όνομα>` | Οι εγγραφές του `data/<όνομα>/log.bin`, με το byte όπου αρχίζει η καθεμία και αν το CRC της είναι σωστό. Στο τέλος λέει τι θα κάνει ο κόμβος με το αρχείο όταν ξεκινήσει. |
+| `./cluster.sh damage <όνομα> <n\|last>` | Σταματά τον κόμβο και αλλάζει **ένα bit** στην εντολή της εγγραφής n (ή της τελευταίας), π.χ. το `PUT x 5` γίνεται `PUT x 4`. Μετά, το `./cluster.sh start <όνομα>` δείχνει τι κάνει ο κόμβος (βλ. «Δοκιμή του CRC»). |
+| `./cluster.sh reset-log <όνομα>` | Σταματά τον κόμβο και μετονομάζει το `log.bin` σε `log.bin.damaged`. Ο κόμβος ξεκινά με άδειο log και παίρνει όλες τις εγγραφές από τον leader. |
 | `./cluster.sh` | Βοήθεια |
 
 Οι κόμβοι τρέχουν σε δικό τους session (`setsid`): συνεχίζουν και όταν κλείσει το terminal, ώσπου να δώσεις `./cluster.sh stop`.
@@ -356,7 +362,7 @@ MAVEN_OPTS="-Xmx256m -XX:+UseSerialGC" mvn -q exec:java "-Dexec.mainClass=gr.uop
 
 Με `exec:java` ο κόμβος τρέχει μέσα στη JVM του Maven, γι' αυτό η μνήμη μπαίνει στο `MAVEN_OPTS` και όχι στα `-D...`. Για log σε αρχείο, πρόσθεσε στο τέλος `"-Draft.color=false" 2>&1 | tee -a logs/tripoli.log`. Ξεκίνα πειράματα αφού **όλοι** οι κόμβοι τυπώσουν `dashboard API on ...`.
 
-**Tests:** `mvn test`
+**Tests:** `mvn test` (57 tests). Τα 7 του `RaftClusterTest` ξεκινούν cluster 3 κόμβων μέσα στο ίδιο JVM, σε ελεύθερες θύρες και προσωρινούς φακέλους, άρα δεν πειράζουν ένα cluster που τρέχει ήδη.
 
 ### 4. Με Docker Compose
 
@@ -383,8 +389,22 @@ Dashboard: `http://127.0.0.1:<http_port_που_έχεις_βάλει_στο_conf
 | `docker compose start <όνομα>` | Ξεκινά ξανά έναν κόμβο. Τα δεδομένα του παραμένουν. |
 | `docker compose down` | Σταματά και σβήνει τα containers. Τα δεδομένα (volumes) **μένουν**: στο επόμενο `up` οι κόμβοι συνεχίζουν από το term και το log που είχαν. |
 | `docker compose down -v` | Το ίδιο, αλλά σβήνει και τα δεδομένα: εντελώς νέο cluster από το term 0 |
+| `./docker.sh entries <όνομα>` | Οι εγγραφές του `log.bin` του κόμβου και αν το CRC τους είναι σωστό. Τρέχει σε δικό του προσωρινό container, πάνω στο volume του κόμβου, οπότε δουλεύει και όταν ο κόμβος είναι σταματημένος. |
+| `./docker.sh damage <όνομα> <n\|last>` | Σταματά τον κόμβο και αλλάζει ένα bit στην εγγραφή n (ή στην τελευταία). Μετά: `docker compose start <όνομα>` και `docker compose logs --tail 20 <όνομα>`. |
+| `./docker.sh reset-log <όνομα>` | Σταματά τον κόμβο και μετονομάζει το `log.bin` σε `log.bin.damaged`, για να ξεκινήσει με άδειο log |
 
 Οι εντολές προς έναν κόμβο δίνονται και από το **Terminal** του dashboard. Εναλλακτικά, μπορείς να συνδεθείς στο terminal του ίδιου του κόμβου με `docker attach --sig-proxy=false <όνομα>` (στο Git Bash: `winpty docker attach --sig-proxy=false <όνομα>`). Το Ctrl+C αποσυνδέει χωρίς να σταματήσει τον κόμβο.
+
+**Δοκιμή του CRC.** Κάθε εγγραφή του `log.bin` γράφεται ως `[μήκος][εγγραφή][CRC32C]`, και ο κόμβος ελέγχει το CRC κάθε εγγραφής όταν ξεκινά. Με έναν κόμβο που **δεν** είναι leader (εδώ ο `sparti`) και αφού γράψεις κάτι, π.χ. `PUT x 5` και `PUT y 7` από το Terminal του dashboard:
+
+```bash
+./docker.sh entries sparti         # όλες οι εγγραφές με CRC ok
+./docker.sh damage sparti 2        # ένα bit στη 2η εγγραφή: πριν από αυτήν και μετά από αυτήν υπάρχουν κι άλλες
+docker compose start sparti
+docker compose logs --tail 20 sparti
+```
+
+Ο κόμβος **δεν ξεκινά** (`log.bin is damaged at byte ... the node does not start`), γιατί η εγγραφή μπορεί να είναι committed και δεν επιτρέπεται να χαθεί σιωπηλά. Οι υπόλοιποι συνεχίζουν. Με `./docker.sh reset-log sparti` και `docker compose start sparti` ο κόμβος ξεκινά με άδειο log και παίρνει ξανά τις εγγραφές από τον leader. Ο leader γράφει τότε `WARNING sparti lost entries it had confirmed`: θυμόταν ότι ο sparti τις είχε, και τις στέλνει ξανά. Με `damage sparti last` αλλάζει η **τελευταία** εγγραφή: ο κόμβος την πετά με `[WARNING]`, ξεκινά, και την παίρνει ξανά από τον leader, γιατί μια χαλασμένη τελευταία εγγραφή μοιάζει με append που κόπηκε από crash. Χωρίς το CRC, το `PUT x 4` θα διαβαζόταν σαν σωστή εγγραφή. Με το `cluster.sh` οι εντολές είναι ίδιες: `./cluster.sh entries|damage|reset-log` και `./cluster.sh start sparti`. Στο Docker χρειάζεται ένα `docker compose up -d --build` μετά από κάθε αλλαγή στον κώδικα, γιατί οι εντολές τρέχουν από το image.
 
 **Τα αρχεία:**
 
@@ -399,7 +419,7 @@ Dashboard: `http://127.0.0.1:<http_port_που_έχεις_βάλει_στο_conf
 | `-Draft.httpAddress=0.0.0.0` | Μέσα στο container ο HTTP server πρέπει να ακούει σε όλες τις διευθύνσεις, αλλιώς δεν φτάνει κανείς σε αυτόν. |
 | `ports: "127.0.0.1:8081:8081"` | Το dashboard εκτίθεται **μόνο** στον ίδιο υπολογιστή, γιατί από εκεί γίνονται `FAULT` και `CRASH` χωρίς έλεγχο πρόσβασης. |
 | `-Draft.publicHost=127.0.0.1` | Το `GET /cluster` δίνει στη σελίδα διευθύνσεις που ανοίγει ο browser, όχι τα εσωτερικά ονόματα του Docker. |
-| `-Dsun.net.inetaddr.ttl=1` | Αν ένας κόμβος πάρει νέα διεύθυνση, οι άλλοι το μαθαίνουν μέσα σε 1 s. Οι **αποτυχημένες** αναζητήσεις ονομάτων δεν κρατιούνται καθόλου: αυτό ρυθμίζεται στην αρχή της `main` (`networkaddress.cache.negative.ttl=0`), γιατί η JVM αγνοεί την αντίστοιχη ρύθμιση `-D...`. |
+| `-Dsun.net.inetaddr.ttl=1` | Αν ένας κόμβος πάρει νέα διεύθυνση, οι άλλοι το μαθαίνουν μέσα σε 1 s. Οι **αποτυχημένες** αναζητήσεις ονομάτων δεν κρατιούνται καθόλου: αυτό ρυθμίζεται στην αρχή της `main` (`networkaddress.cache.negative.ttl=0`), γιατί η JVM αγνοεί την αντίστοιχη ρύθμιση `-D...`. Εκεί μπαίνει και το `networkaddress.cache.ttl=1` για το gRPC, που αλλιώς ξαναρωτά το DNS για ένα όνομα το πολύ μία φορά στα 30 s: μια πρώτη απάντηση που δεν δούλευε κρατούσε έναν κόμβο έως ~30 s χωρίς leader στην εκκίνηση. |
 | `mac_address` σταθερή ανά κόμβο | Χωρίς αυτήν, το Docker δίνει νέα τυχαία MAC σε κάθε εκκίνηση, και οι άλλοι κόμβοι στέλνουν για λίγα δευτερόλεπτα στην παλιά. Με σταθερή MAC, ένας κόμβος που ξεκινά ξανά ακολουθεί τον leader σε λιγότερο από 1 s. Χρειάζεται σχετικά νέα έκδοση του Docker Compose. |
 | `-Xmx256m -XX:+UseSerialGC`, `mem_limit: 400m` | Όριο μνήμης ανά κόμβο, όπως και στο `cluster.sh`. |
 | `LOGGING_LEVEL_IO_GRPC: ERROR` | Χωρίς αυτό, το gRPC γεμίζει τα logs με προειδοποιήσεις όσο ένας κόμβος είναι κάτω. |
@@ -529,16 +549,15 @@ java -cp target/classes gr.uop.ds.raft.LinearizabilityChecker logs/history.csv
 - Με το `partition.sh`, οι κόμβοι του δεύτερου δικτύου δεν φαίνονται στο dashboard όσο κρατά η διαμέριση.
 - Η πρώτη εκλογή μετά από restart ενός κόμβου είναι ~100 ms πιο αργή (ο κώδικας του gRPC τρέχει για πρώτη φορά στο JVM).
 - Δεν υπάρχουν snapshots / log compaction: το `log.bin` μεγαλώνει συνέχεια και ξαναγράφεται ολόκληρο στον δίσκο.
-- Το `log.bin` δεν έχει checksum (CRC), άρα μια μισογραμμένη εγγραφή δεν ανιχνεύεται.
+- Αν αλλοιωθεί μια εγγραφή πριν από το τέλος του `log.bin`, ο κόμβος δεν ξεκινά, γιατί η εγγραφή μπορεί να ήταν committed. Δεν υπάρχει αυτόματη ανάκτηση από τους άλλους κόμβους: χρειάζεται παρέμβαση.
 - Οι client sessions κρατιούνται στη μνήμη και δεν λήγουν ποτέ.
 - Χωρίς πλειοψηφία (2 από τους 3 ή 3 από τους 5 κόμβους σε σφάλμα) το cluster σταματά να απαντά: διαλέγει συνέπεια αντί για διαθεσιμότητα, όπως προβλέπει ο Raft.
 
 ## Επόμενα βήματα
 
-1. Integration tests (πτώση leader, διαμέριση, restart) και CRC στο `log.bin`.
-2. Ξανά οι μετρήσεις με `FAULT delay`, που από το `b7904c3` καθυστερεί και τα εξερχόμενα RPC.
-3. Snapshots και log compaction.
-4. Benchmarks με 3/5/7 κόμβους, ταυτόχρονους clients και αυξανόμενο φόρτο.
+1. Ξανά οι μετρήσεις με `FAULT delay`, που από το `b7904c3` καθυστερεί και τα εξερχόμενα RPC.
+2. Snapshots και log compaction.
+3. Benchmarks με 3/5/7 κόμβους, ταυτόχρονους clients και αυξανόμενο φόρτο.
 
 ---
 

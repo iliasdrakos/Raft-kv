@@ -2,6 +2,7 @@ package gr.uop.ds.raft;
 
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -242,5 +243,40 @@ class RaftClusterTest {
         long afterRestart = nodes.get(f).snapshot().lastLogIndex();
         assertTrue(afterRestart >= 2, "the log came back from log.bin, it has " + afterRestart + " entries");
         await(f + " catches up to k = 2", () -> "2".equals(nodes.get(f).localGet("k")));
+    }
+
+    @Test
+    void followerThatLostItsLogGetsItAgain() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        assertTrue(run(leader, "PUT k 1").getSuccess());
+        assertTrue(run(leader, "PUT k 2").getSuccess());
+        String f = follower(leader);
+        await(f + " has k = 2", () -> "2".equals(nodes.get(f).localGet("k")));
+
+        stopNode(f);
+        // like ./cluster.sh reset-log, log.bin is gone but state.txt with the term and the vote stays
+        Files.move(dir.resolve(f).resolve("log.bin"), dir.resolve(f).resolve("log.bin.damaged"));
+        startNode(f);
+        // the leader still remembers that f had every entry, and it must send them again all the same
+        await(f + " gets k = 2 again", () -> "2".equals(nodes.get(f).localGet("k")));
+    }
+
+    @Test
+    void followerThatDroppedADamagedLastEntryGetsItAgain() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        assertTrue(run(leader, "PUT k 1").getSuccess());
+        assertTrue(run(leader, "PUT k 2").getSuccess());
+        String f = follower(leader);
+        await(f + " has k = 2", () -> "2".equals(nodes.get(f).localGet("k")));
+        long last = nodes.get(f).snapshot().lastLogIndex();
+
+        stopNode(f);
+        LogTool.damage(dir.resolve(f).resolve("log.bin"), "last");   // like ./cluster.sh damage f last
+        // we check before the start, because after it the leader may send the entry again at once
+        assertEquals(last - 1, new LogStorage(dir.resolve(f)).load().size(), "the CRC is wrong, so the last entry is dropped");
+        startNode(f);
+        await(f + " gets the last entry again", () -> "2".equals(nodes.get(f).localGet("k")));
     }
 }

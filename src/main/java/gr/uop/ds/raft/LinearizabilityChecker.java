@@ -28,7 +28,7 @@ import java.util.TreeMap;
  * - GET ok:      must be in the order and must see the current value
  * - GET not ok:  changed nothing and has no value to check: left out
  *
- * Initial value: the cluster may not be empty when the client starts (log.bin of an earlier run).
+ * Τhe cluster may not be empty when the client starts.
  * A GET that returns a value that no PUT in this history wrote can only have seen the value the key
  * had before the history started. So such values are the candidates for the initial value of the key;
  * we try each one (and "(not found)" when there is none) and the key is linearizable if one works.
@@ -54,7 +54,8 @@ public class LinearizabilityChecker {
         System.exit(allOk ? 0 : 1);
     }
 
-    private static boolean checkFile(String file) throws IOException {
+    // not private because LinearizabilityCheckerTest calls it with small histories
+    static boolean checkFile(String file) throws IOException {
         Map<String, List<Op>> byKey = new TreeMap<>();
         Map<String, Set<String>> writtenByKey = new TreeMap<>(); // every value a PUT of this history tried to write, fail included
         int skippedFail = 0, unknownPuts = 0, lines = 0;
