@@ -42,6 +42,11 @@ public class Raft {
         // In Docker a restarted container is missing from DNS for a moment
         // It must run before the first lookup, because the JVM reads it once.
         java.security.Security.setProperty("networkaddress.cache.negative.ttl", "0");
+        // gRPC does not look up a name again for 30 s, so a first answer that does not work
+        // keeps a peer unreachable for 30 s even after its container is up
+        // gRPC reads this system property and the JVM reads the security property with the same name
+        System.setProperty("networkaddress.cache.ttl", "1");
+        java.security.Security.setProperty("networkaddress.cache.ttl", "1");
         // In Docker the containers start together so a peer may not be in DNS yet
         // and gRPC prints a WARNING with a long stack trace for it, then finds it by itself
         // Spring hides these only after it starts, so we hide them from the start

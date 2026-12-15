@@ -26,7 +26,11 @@ public class PersistentState {
     private final Path tmp; // written first, then renamed over file
 
     public PersistentState(String nodeId) throws IOException {
-        Path dir = Path.of("data", nodeId);          // e.g. data/node1/
+        this(Path.of("data", nodeId));          // e.g. data/node1/
+    }
+
+    // the tests give every node its own folder
+    public PersistentState(Path dir) throws IOException {
         Files.createDirectories(dir);
         this.file = dir.resolve("state.txt");
         this.tmp  = dir.resolve("state.txt.tmp");

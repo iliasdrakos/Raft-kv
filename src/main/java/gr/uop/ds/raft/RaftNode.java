@@ -40,9 +40,10 @@ import gr.uop.ds.raft.proto.VoteRequest;
 import gr.uop.ds.raft.proto.VoteResponse;
 import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.netty.channel.ChannelOption;
 import io.grpc.stub.StreamObserver;
 
 /**
@@ -127,18 +128,30 @@ public class RaftNode {
      * @throws IOException if the saved state cannot be read
      */
     public RaftNode(String nodeId, Map<String, String> cluster, FaultInjector faults) throws IOException {
+        this(nodeId, cluster, faults, Path.of("data", nodeId));
+    }
+
+    /**
+     * The same node with its state.txt and log.bin in another folder
+     * The tests use it so every node of a test cluster has its own empty folder
+     */
+    public RaftNode(String nodeId, Map<String, String> cluster, FaultInjector faults, Path dataDir) throws IOException {
         this.nodeId = nodeId;
         int idWidth = cluster.keySet().stream().mapToInt(String::length).max().orElse(nodeId.length());
         this.out = new NodeLogger(nodeId, idWidth);
-        this.storage = new PersistentState(nodeId);
-        this.log = new RaftLog(new LogStorage(Path.of("data", nodeId)));
+        this.storage = new PersistentState(dataDir);
+        this.log = new RaftLog(new LogStorage(dataDir));
         PersistentState.State saved = storage.load();
         this.currentTerm = saved.currentTerm();
         this.votedFor = saved.votedFor();
         for (var e : cluster.entrySet()) {
             if (e.getKey().equals(nodeId)) continue;
-            ManagedChannel ch = ManagedChannelBuilder.forTarget(e.getValue())
-                    .usePlaintext().intercept(faults.towards(e.getKey())).build();   // needed for a partition
+            ManagedChannel ch = NettyChannelBuilder.forTarget(e.getValue())
+                    .usePlaintext()
+                    // a connect that gets no answer at all keeps the channel busy for the 30 s of Netty
+                    // and every RPC to this peer waits for it, so we give up after 1 s and try again
+                    .withOption(ChannelOption.CONNECT_TIMEOUT_MILLIS, 1000)
+                    .intercept(faults.towards(e.getKey())).build();   // needed for a partition
             channels.put(e.getKey(), ch);
             ch.getState(true);
             peers.put(e.getKey(), RaftServiceGrpc.newBlockingStub(ch));
@@ -153,6 +166,15 @@ public class RaftNode {
     }
 
     public String getNodeId() {return this.nodeId;}
+
+    /**
+     * Stops the timers and closes the channels to the other nodes, like a crash but the JVM keeps running
+     * The tests use it to stop a node and start it again from its folder
+     */
+    public void stop() {
+        scheduler.shutdownNow();
+        for (ManagedChannel ch : channels.values()) ch.shutdownNow();
+    }
 
     /**
      * Starts the two background tasks: the election timer (on every node) and the
@@ -1069,7 +1091,9 @@ public class RaftNode {
                     }
                     @Override public void onError(Throwable t) {
                         Status s = Status.fromThrowable(t);
-                        markPeer(peer, false, s.getCode() + " " + s.getDescription());
+                        // the cause says what really failed, for example which address did not answer
+                        String cause = s.getCause() == null ? "" : ", " + s.getCause().getMessage();
+                        markPeer(peer, false, s.getCode() + " " + s.getDescription() + cause);
                         channels.get(peer).resetConnectBackoff();
                         release(peer);                                 // if it failed wait for the next tick, no hot loop
                     }

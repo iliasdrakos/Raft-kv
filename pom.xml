@@ -43,7 +43,7 @@
       <groupId>io.grpc</groupId>
       <artifactId>grpc-netty-shaded</artifactId>
       <version>${grpc.version}</version>
-      <scope>runtime</scope>
+      <!-- compile and not runtime, because RaftNode sets the connect timeout of its channels with NettyChannelBuilder -->
     </dependency>
     <!-- Serialization -->
     <dependency>
