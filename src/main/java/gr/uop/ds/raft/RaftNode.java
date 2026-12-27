@@ -1,5 +1,6 @@
 package gr.uop.ds.raft;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -12,6 +13,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
@@ -36,9 +38,14 @@ import gr.uop.ds.raft.proto.CommandRequest;
 import gr.uop.ds.raft.proto.CommandResponse;
 import gr.uop.ds.raft.proto.LogEntry;
 import gr.uop.ds.raft.proto.RaftServiceGrpc;
+import gr.uop.ds.raft.proto.SnapshotRequest;
+import gr.uop.ds.raft.proto.SnapshotResponse;
 import gr.uop.ds.raft.proto.VoteRequest;
 import gr.uop.ds.raft.proto.VoteResponse;
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.ConnectivityState;
+import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -81,6 +88,38 @@ public class RaftNode {
     private final Map<Long, CompletableFuture<String>> pending = new HashMap<>(); // index -> waiting client
     private final Map<String, Long> lastAckAt = new HashMap<>(); // when each peer last answered us
 
+    // Snapshots: the KvStore at one index, so the log does not have to keep every entry for ever
+    private final SnapshotStorage snapshots;
+    private Snapshot snapshot;              // the newest one, null until we take or receive the first
+    private long snapshotTriedAt;           // lastApplied when we last tried to take one
+    private final Map<String, Transfer> sending = new HashMap<>(); // leader only, followers that receive a snapshot now
+    private SnapshotRequest receivingFrom;  // follower only, the first piece of the snapshot that is coming
+    private ByteArrayOutputStream received; // and the bytes that came until now
+
+    /** A snapshot on its way to one follower. It stays the same one even if we take a newer snapshot meanwhile. */
+    private record Transfer(Snapshot snapshot, int offset, int crc) { }
+
+    // Client commands that wait to be written in the log. The log writer takes all of them together
+    private final LinkedBlockingQueue<NewCommand> newCommands = new LinkedBlockingQueue<>();
+    private Thread logWriter;
+
+    private static class NewCommand {
+        final String command;
+        final String clientId;
+        final long seq;
+        final CompletableFuture<String> result = new CompletableFuture<>();
+        volatile long index = 0;            // 0 until it is in the log
+
+        NewCommand(String command, String clientId, long seq) {
+            this.command = command;
+            this.clientId = clientId;
+            this.seq = seq;
+        }
+    }
+
+    // the command was never written in the log, so the client may surely send it again
+    private static class NotTheLeader extends RuntimeException { }
+
     // Infrastructure: not part of the Raft algorithm, just what we need to run it
     private final String nodeId;
     private final PersistentState storage; // writes currentTerm and votedFor to data/<nodeId>/state.txt
@@ -118,6 +157,21 @@ public class RaftNode {
     private static final long ELECTION_MIN_MS = Long.getLong("raft.electionMin", 1500);
     private static final long ELECTION_MAX_MS = Long.getLong("raft.electionMax", 3000);
 
+    // how many commands may share one fsync, -Draft.maxBatch=1 writes every command alone
+    private static final int MAX_BATCH = Integer.getInteger("raft.maxBatch", 1000);
+    // one AppendEntries stops at these, a follower that is far behind gets many small messages and not a huge one
+    private static final int MAX_ENTRIES_PER_MESSAGE = 1000;
+    private static final long MAX_BYTES_PER_MESSAGE = 1 << 20;   // gRPC refuses messages over 4 MB
+    private static final int SNAPSHOT_PIECE_BYTES = Integer.getInteger("raft.snapshotPiece", 512 * 1024);
+
+    // a snapshot after this many new entries, -Draft.snapshotEvery=0 never takes one
+    private long snapshotEvery = Long.getLong("raft.snapshotEvery", 5000);
+    // the entries before the snapshot that we still keep, so a follower that is only a little behind
+    // gets these few entries and not the whole snapshot
+    private long snapshotKeep = Long.getLong("raft.snapshotKeep", snapshotEvery / 10);
+    private final long createdAt = System.currentTimeMillis();
+    private boolean caughtUp = false;       // for one line in the log, how long a restart took
+
     /**
      * Creates the node as a FOLLOWER and restores currentTerm and votedFor from disk,
      * so a restarted node never goes back to an older term and never forgets its vote.
@@ -140,7 +194,20 @@ public class RaftNode {
         int idWidth = cluster.keySet().stream().mapToInt(String::length).max().orElse(nodeId.length());
         this.out = new NodeLogger(nodeId, idWidth);
         this.storage = new PersistentState(dataDir);
-        this.log = new RaftLog(new LogStorage(dataDir));
+        this.snapshots = new SnapshotStorage(dataDir);
+        this.snapshot = snapshots.load();
+        long snapshotIndex = 0;
+        long snapshotTerm = 0;
+        if (snapshot != null) {
+            kv.restore(snapshot.data());
+            snapshotIndex = snapshot.lastIndex();
+            snapshotTerm = snapshot.lastTerm();
+        }
+        // only committed entries go into a snapshot, so everything up to it is committed and applied
+        this.commitIndex = snapshotIndex;
+        this.lastApplied = snapshotIndex;
+        this.snapshotTriedAt = snapshotIndex;
+        this.log = new RaftLog(new LogStorage(dataDir), snapshotIndex, snapshotTerm);
         PersistentState.State saved = storage.load();
         this.currentTerm = saved.currentTerm();
         this.votedFor = saved.votedFor();
@@ -158,11 +225,17 @@ public class RaftNode {
             asyncPeers.put(e.getKey(), RaftServiceGrpc.newStub(ch));
         }
         print(DISK, "loaded state.txt: term=" + currentTerm + ", votedFor=" + (votedFor == null ? "none" : votedFor));
-        print(DISK, "loaded log.bin: " + log.lastIndex() + " entries (last " + log.lastIndex() + "/t" + log.lastTerm() + ")");
+        if (snapshot != null) {
+            print(DISK, "loaded snapshot.bin: up to " + snapshotIndex + "/t" + snapshotTerm + ", " + kv.size() + " keys, "
+                    + snapshot.data().length + " bytes");
+        }
+        print(DISK, "loaded log.bin: " + (log.lastIndex() - log.baseIndex()) + " entries (last " + log.lastIndex() + "/t" + log.lastTerm()
+                + "), all from disk in " + (System.currentTimeMillis() - createdAt) + " ms");
         print(STATE, "started as FOLLOWER, peers=" + peers.keySet());
         print(STATE, "timing: heartbeat=" + HEARTBEAT_MS + " ms, election timeout=" + ELECTION_MIN_MS + "-" + ELECTION_MAX_MS
         + " ms, pre-vote=" + (preVoteEnabled ? "on" : "off") + ", check-quorum=" + (checkQuorumEnabled ? "on" : "off") 
-        + ", read-index=" + (readIndexEnabled ? "on" : "off") +  ", unsafe-reads=" + unsafeReads);
+        + ", read-index=" + (readIndexEnabled ? "on" : "off") +  ", unsafe-reads=" + unsafeReads
+        + ", snapshot-every=" + snapshotEvery + ", max-batch=" + MAX_BATCH);
     }
 
     public String getNodeId() {return this.nodeId;}
@@ -173,6 +246,7 @@ public class RaftNode {
      */
     public void stop() {
         scheduler.shutdownNow();
+        if (logWriter != null) logWriter.interrupt();
         for (ManagedChannel ch : channels.values()) ch.shutdownNow();
     }
 
@@ -182,6 +256,9 @@ public class RaftNode {
      * Called after the gRPC server is up, so we can already answer our peers.
      */
     public void start() {
+        logWriter = new Thread(this::writeNewCommands, nodeId + "-log-writer");
+        logWriter.setDaemon(true);
+        logWriter.start();
         resetElectionTimer();
         scheduler.scheduleAtFixedRate(this::sendHeartbeatsIfLeader, 0, HEARTBEAT_MS, TimeUnit.MILLISECONDS);
         // followers never talk to each other: a channel to a peer that restarted stays IDLE until the
@@ -228,6 +305,9 @@ public class RaftNode {
                     f.completeExceptionally(new IllegalStateException("lost leadership"));
                 }
                 pending.clear();
+                // our timer fired once while we were the leader and nobody started it again. Without it we would wait
+                // for another leader forever, even when we are the only one that can win
+                resetElectionTimer();
             }
         }
     }
@@ -413,11 +493,17 @@ public class RaftNode {
             if(ok && req.getLeaderCommit() > commitIndex) {
                 long oldCommit = commitIndex;
                 commitIndex = Math.min(req.getLeaderCommit(), req.getPrevLogIndex() + req.getEntriesCount()); // min because the follower knows that his log are the same with the leader if only he has at least prevLogIndex + entriesCount
+                commitIndex = Math.max(commitIndex, oldCommit); // a late message knows less than we do, and what is committed stays committed
                 if (commitIndex != oldCommit) {
                     print(COMMIT, "commitIndex " + oldCommit + " -> " + commitIndex + " (leaderCommit=" + req.getLeaderCommit() + ")");
                 }
             }
             applyCommitted(); // apply to the KvStore everything that just became committed
+            if (ok && !caughtUp && lastApplied > 0 && lastApplied >= req.getLeaderCommit()) {
+                caughtUp = true;
+                print(STATE, "caught up with the leader: applied up to " + lastApplied + ", "
+                        + (System.currentTimeMillis() - createdAt) + " ms after the start");
+            }
             rsp = AppendResponse.newBuilder()
                     .setTerm(currentTerm)
                     .setSuccess(ok)
@@ -426,6 +512,78 @@ public class RaftNode {
             if (show) print(SEND, "-> " + leader + " " + NodeLogger.fmt(rsp));
         }
         return rsp;
+    }
+
+    /**
+     * Handles a piece of the leader's snapshot. The leader sends it when we need entries it has thrown away,
+     * so AppendEntries can no longer help us. Every piece is also a sign that the leader is alive.
+     * We answer how many bytes we have, so a lost or repeated piece does no harm and the leader goes on from there.
+     */
+    public synchronized SnapshotResponse onInstallSnapshot(SnapshotRequest req) {
+        String leader = req.getLeaderId();
+        markPeer(leader, true, null);
+        print(RECV, "<- " + leader + " " + NodeLogger.fmt(req));
+        SnapshotResponse.Builder rsp = SnapshotResponse.newBuilder();
+        if (req.getTerm() < currentTerm) {
+            print(REPL, "REJECT the snapshot: " + leader + " is an old leader (term " + req.getTerm() + " < ours " + currentTerm + ")");
+        } else {
+            // the same as in onAppendEntries, only the leader of this term sends a snapshot
+            stepDownIfNewerTerm(req.getTerm(), leader);
+            if (!leader.equals(currentLeader)) print(STATE, "following leader " + leader + " (term " + req.getTerm() + ")");
+            role = Role.FOLLOWER;
+            currentLeader = leader;
+            stats.leaderFound();
+            lastHeartbeatAt = System.currentTimeMillis();
+            resetElectionTimer();
+            receivePiece(req, rsp);
+        }
+        SnapshotResponse answer = rsp.setTerm(currentTerm).build();
+        print(SEND, "-> " + leader + " " + NodeLogger.fmt(answer));
+        return answer;
+    }
+
+    // must be called while holding the lock
+    private void receivePiece(SnapshotRequest req, SnapshotResponse.Builder rsp) {
+        if (req.getLastIncludedIndex() <= commitIndex) {   // a late piece, we already have all of this
+            rsp.setInstalled(true);
+            return;
+        }
+        // one leader sends the same bytes for the same index, but the bytes of another leader may be in another order
+        boolean same = receivingFrom != null && receivingFrom.getTerm() == req.getTerm()
+                && receivingFrom.getLastIncludedIndex() == req.getLastIncludedIndex();
+        if (!same) {
+            receivingFrom = req;
+            received = new ByteArrayOutputStream();
+        }
+        if (req.getOffset() == received.size()) received.writeBytes(req.getData().toByteArray());
+        rsp.setNextOffset(received.size());
+        if (!req.getDone() || received.size() != req.getOffset() + req.getData().size()) return;
+
+        byte[] data = received.toByteArray();
+        receivingFrom = null;
+        received = null;
+        if (LogStorage.crc(data) != req.getCrc()) {
+            print(ERROR, "the snapshot of " + req.getLeaderId() + " has a wrong CRC, we ask for it again from the start");
+            rsp.setNextOffset(0);
+            return;
+        }
+        Snapshot s = new Snapshot(req.getLastIncludedIndex(), req.getLastIncludedTerm(), data);
+        try {
+            snapshots.save(s);   // first the snapshot and then the log, the other way round a crash could lose both
+            kv.restore(data);
+        } catch (InvalidProtocolBufferException e) {
+            throw new IllegalStateException("the CRC is right but this is not a snapshot", e);
+        }
+        long before = lastApplied;
+        log.startAfter(s.lastIndex(), s.lastTerm());
+        snapshot = s;
+        snapshotTriedAt = s.lastIndex();
+        commitIndex = s.lastIndex();
+        lastApplied = s.lastIndex();
+        notifyAll();
+        rsp.setInstalled(true);
+        print(DISK, "INSTALLED the snapshot of " + req.getLeaderId() + ": applied " + before + " -> " + lastApplied
+                + " in one step, " + kv.size() + " keys, " + data.length + " bytes, the log goes on from " + (s.lastIndex() + 1));
     }
 
     // first index where the leader's entries disagree with ours (0 = none); used only for printing
@@ -464,39 +622,30 @@ public class RaftNode {
                     .build();
         }
         if (readIndexEnabled && isRead(command)) return readIndexGet(command.trim().split("\\s+")[1]); // no log entry for reads
-        long index;
-        CompletableFuture<String> future = new CompletableFuture<>();
-        synchronized (this) {
-            if (role != Role.LEADER) {
-                print(CLIENT, "\"" + command + "\" rejected: not the leader, the leader is "
-                        + (currentLeader == null ? "unknown" : currentLeader));
-                return CommandResponse.newBuilder()
-                                    .setSuccess(false)
-                                    .setResult("not the leader")
-                                    .setLeaderId(currentLeader != null ? currentLeader : "")
-                                    .build();
-            }
-            index = log.lastIndex() + 1;
-            log.append(LogEntry.newBuilder().setIndex(index).setTerm(currentTerm).setCommand(command)
-                .setClientId(clientId).setSeq(seq).build());
-            pending.put(index, future);
-            stats.appended(index);
-            print(CLIENT, "\"" + command + "\" appended at index " + index + " (term " + currentTerm
-                    + "), saved to log.bin, waiting for a majority");
-            
-        }
-        
-        sendHeartbeatsIfLeader();   // replicate now instead of waiting up to 500 ms for the next tick
-        
+        // We do not take the lock here, not even to ask if we are the leader. The node holds it during an fsync,
+        // so the commands that arrive meanwhile would wait outside of the queue and miss the next fsync.
+        // The log writer asks it, with the lock
+        NewCommand waiting = new NewCommand(command, clientId, seq);
+        newCommands.add(waiting);
+
         try {
-            String result = future.get(1500, TimeUnit.MILLISECONDS);
+            String result = waiting.result.get(1500, TimeUnit.MILLISECONDS);
             return CommandResponse.newBuilder()
                     .setSuccess(true)
                     .setResult(result)
                     .setLeaderId(nodeId)
-                    .setIndex(index)
+                    .setIndex(waiting.index)
                         .build();
         } catch (TimeoutException e) {
+            if (newCommands.remove(waiting)) {   // it never reached the log, so it will surely not run
+                print(ERROR, "\"" + command + "\" waited 1500 ms and was not even written, the disk is too slow for this load");
+                return CommandResponse.newBuilder()
+                        .setSuccess(false)
+                        .setResult("the leader is too busy, the command was not written, try again")
+                        .setLeaderId(nodeId)
+                        .build();
+            }
+            long index = waiting.index;
             synchronized (this) {
                 pending.remove(index);
             }
@@ -508,15 +657,74 @@ public class RaftNode {
                     .setIndex(index)
                     .build();
         } catch (ExecutionException | InterruptedException e) {
+            if (e.getCause() instanceof NotTheLeader) return notTheLeader(command);
             String why = e.getCause() != null ? e.getCause().getMessage() : e.getMessage();
             return CommandResponse.newBuilder()
                     .setSuccess(false)
                     .setResult("unknown outcome: " + why)
                     .setLeaderId("")
-                    .setIndex(index)
+                    .setIndex(waiting.index)
                     .build();
         }
                                   
+    }
+
+    private synchronized CommandResponse notTheLeader(String command) {
+        print(CLIENT, "\"" + command + "\" rejected: not the leader, the leader is "
+                + (currentLeader == null ? "unknown" : currentLeader));
+        return CommandResponse.newBuilder()
+                            .setSuccess(false)
+                            .setResult("not the leader")
+                            .setLeaderId(currentLeader != null ? currentLeader : "")
+                            .build();
+    }
+
+    /**
+     * The log writer, one thread that appends the client commands to the log (group commit).
+     * While it waits for the disk more commands arrive, and it writes all of them with the next fsync.
+     * So nobody waits on purpose, a single client is as fast as before and many clients share the cost.
+     */
+    private void writeNewCommands() {
+        List<NewCommand> batch = new ArrayList<>();
+        while (true) {
+            batch.clear();
+            try {
+                batch.add(newCommands.take());
+                newCommands.drainTo(batch, MAX_BATCH - 1);
+                appendCommands(batch);
+                sendHeartbeatsIfLeader();   // replicate now instead of waiting up to 500 ms for the next tick
+            } catch (InterruptedException e) {
+                return;   // stop()
+            } catch (Throwable t) {
+                // this thread must stay alive, without it the node cannot write any command
+                System.err.println("[" + nodeId + "] could not write " + batch.size() + " commands: " + t);
+                t.printStackTrace();
+                for (NewCommand c : batch) c.result.completeExceptionally(new IllegalStateException("could not write the log"));
+            }
+        }
+    }
+
+    private synchronized void appendCommands(List<NewCommand> batch) {
+        if (role != Role.LEADER) {   // we lost the leadership while they were waiting
+            for (NewCommand c : batch) c.result.completeExceptionally(new NotTheLeader());
+            return;
+        }
+        List<LogEntry> entries = new ArrayList<>();
+        long index = log.lastIndex();
+        for (NewCommand c : batch) {
+            c.index = ++index;
+            entries.add(LogEntry.newBuilder().setIndex(index).setTerm(currentTerm).setCommand(c.command)
+                    .setClientId(c.clientId).setSeq(c.seq).build());
+            pending.put(index, c.result);
+            stats.appended(index);
+        }
+        log.appendAll(entries);
+        stats.wrote(batch.size());
+        for (NewCommand c : batch) {
+            print(CLIENT, "\"" + c.command + "\" appended at index " + c.index + " (term " + currentTerm
+                    + "), saved to log.bin, waiting for a majority");
+        }
+        if (batch.size() > 1) print(CLIENT, "one fsync for " + batch.size() + " commands");
     }
 
     // Pre-Vote: asks every peer at the same time if they WOULD vote for us in term currentTerm + 1.
@@ -607,18 +815,21 @@ public class RaftNode {
      */
     public CommandResponse readIndexGet(String key) {
         long readIndex;
+        long term;
         long t = System.nanoTime();
         synchronized (this) {
             if (role != Role.LEADER) return readFailed("not the leader");
             if (log.termAt(commitIndex) != currentTerm) return readFailed("no entry of term " + currentTerm + " committed yet, try again");
             readIndex = commitIndex;
+            term = currentTerm;
             readRequestedAt = Math.max(readRequestedAt, t);
         }
         sendHeartbeatsIfLeader(); // start the round now, do not wait for the next tick
         long deadline = System.currentTimeMillis() + 1500;
         synchronized (this) {
             while (true) {
-                if (role != Role.LEADER) return readFailed("lost leadership, try again");
+                // we may have lost the leadership and won it again meanwhile, then our readIndex is too old
+                if (role != Role.LEADER || currentTerm != term) return readFailed("lost leadership, try again");
                 int heard = 1; // ourselves
                 for (String peer : peers.keySet()) {
                     if (lastAckSentAt.getOrDefault(peer, 0L) >= t) heard++;
@@ -878,6 +1089,47 @@ public class RaftNode {
             }
             notifyAll(); // a waiting read may continue
         }
+        if (snapshotEvery > 0 && lastApplied - snapshotTriedAt >= snapshotEvery) takeSnapshot(snapshotKeep);
+    }
+
+    /** The SNAPSHOT command: a snapshot now, and no entry stays before it. */
+    public synchronized String takeSnapshotNow() {
+        if (snapshot != null && snapshot.lastIndex() == lastApplied && log.baseIndex() == lastApplied) {
+            return "nothing new since the last snapshot (up to " + lastApplied + ")";
+        }
+        if (lastApplied == 0) return "nothing is applied yet";
+        return takeSnapshot(0);
+    }
+
+    // must be called while holding the lock
+    // every node does it alone and at its own time, the entries are committed so nobody has to agree
+    private String takeSnapshot(long keep) {
+        snapshotTriedAt = lastApplied;
+        long t0 = System.nanoTime();
+        try {
+            if (snapshot == null || snapshot.lastIndex() < lastApplied) {
+                Snapshot s = new Snapshot(lastApplied, log.termAt(lastApplied), kv.toBytes());
+                snapshots.save(s);   // first the snapshot and then the log, the other way round a crash could lose both
+                snapshot = s;
+            }
+            long from = log.baseIndex();
+            log.compactTo(lastApplied - keep);
+            String done = "SNAPSHOT up to " + snapshot.lastIndex() + "/t" + snapshot.lastTerm() + ": " + kv.size() + " keys, "
+                    + snapshot.data().length + " bytes, threw away entries " + (from + 1) + " to " + log.baseIndex()
+                    + ", " + (System.nanoTime() - t0) / 1_000_000 + " ms";
+            print(DISK, done);
+            return done;
+        } catch (RuntimeException e) {
+            // for example the disk is full. The log still has every entry, so we lose nothing and try again later
+            print(ERROR, "could not take a snapshot: " + e);
+            return "could not take a snapshot: " + e;
+        }
+    }
+
+    // the tests use it, in the terminal it is -Draft.snapshotEvery
+    synchronized void setSnapshotEvery(long entries, long keep) {
+        snapshotEvery = entries;
+        snapshotKeep = keep;
     }
 
     /**
@@ -887,6 +1139,7 @@ public class RaftNode {
     // must be called while holding the lock
     private void becomeLeader() {
         inFlight.clear();
+        sending.clear();
         scheduler.execute(this::sendHeartbeatsIfLeader);   // tell the followers now, not at the next HEARTBEAT_MS tick
         stats.electionWon();
         stats.leaderFound();
@@ -994,7 +1247,8 @@ public class RaftNode {
                     receivedFrom.getOrDefault(p, 0L)));
         }
         return new NodeStatus(nodeId, role, currentTerm, currentLeader, votedFor,
-                commitIndex, lastApplied, log.lastIndex(), log.lastTerm(), kv.size(),
+                commitIndex, lastApplied, log.lastIndex(), log.lastTerm(),
+                snapshot == null ? 0 : snapshot.lastIndex(), log.lastIndex() - log.baseIndex(), kv.size(),
                 preVoteEnabled, checkQuorumEnabled, readIndexEnabled,
                 lastElection, stats.leaderlessMs(now),
                 List.copyOf(peerList));
@@ -1008,8 +1262,11 @@ public class RaftNode {
     /** The LOG command: every entry of our log and whether it is committed and applied. */
     public synchronized String logView() {
         if (log.lastIndex() == 0) return " (empty log)";
-        StringBuilder sb = new StringBuilder(" index  term  status     command\n");
-        for (long i = 1; i <= log.lastIndex(); i++) {
+        StringBuilder sb = new StringBuilder();
+        if (snapshot != null) sb.append(" the snapshot has the result of 1 to ").append(snapshot.lastIndex())
+                .append(", the log starts at ").append(log.baseIndex() + 1).append('\n');
+        sb.append(" index  term  status     command\n");
+        for (long i = log.baseIndex() + 1; i <= log.lastIndex(); i++) {
             LogEntry e = log.get(i);
             String status = i <= lastApplied ? "applied" : (i <= commitIndex ? "committed" : "pending");
             sb.append(String.format(" %5d  %4d  %-9s  %s%n", i, e.getTerm(), status, e.getCommand()));
@@ -1073,24 +1330,35 @@ public class RaftNode {
     private void replicateTo(String peer) {
         AppendRequest req;
         boolean show;
+        SnapshotRequest piece = null;
         synchronized (this) {
             if (role != Role.LEADER || inFlight.contains(peer)) return;   // one request at a time per follower
             long next = nextIndex.get(peer);
+            if (next <= log.baseIndex()) piece = nextPiece(peer);   // we threw away the entry it needs
             long prevIndex = next - 1;
-            req = AppendRequest.newBuilder()
+            req = piece != null ? null : AppendRequest.newBuilder()
                     .setTerm(currentTerm)
                     .setLeaderId(nodeId)
                     .setPrevLogIndex(prevIndex)
                     .setPrevLogTerm(log.termAt(prevIndex))
-                    .addAllEntries(log.entriesFrom(next))
+                    .addAllEntries(log.entriesFrom(next, MAX_ENTRIES_PER_MESSAGE, MAX_BYTES_PER_MESSAGE))
                     .setLeaderCommit(commitIndex)
                     .build();
-            show = out.isVerbose() || (req.getEntriesCount() > 0 && !Boolean.FALSE.equals(peerUp.get(peer)));
+            // to a peer that does not answer we print nothing, or there would be a line for every heartbeat
+            show = out.isVerbose() || ((piece != null || req.getEntriesCount() > 0) && !Boolean.FALSE.equals(peerUp.get(peer)));
             inFlight.add(peer);
+        }
+        if (piece != null) {
+            if (show) print(SEND, "-> " + peer + " " + NodeLogger.fmt(piece));
+            sendPiece(peer, piece);
+            return;
         }
         if (show) print(SEND, "-> " + peer + " " + NodeLogger.fmt(req));
         final long sentAt = System.nanoTime(); // the follower answers after this moment
-        asyncPeers.get(peer).withDeadlineAfter(300, TimeUnit.MILLISECONDS)
+        // A gRPC call belongs to the call that started it. When a client command arrives by gRPC and we send from
+        // its thread, the answer to the client would cancel our message to the slower followers, and they
+        // would wait for the next heartbeat. ROOT belongs to nobody
+        Context.ROOT.run(() -> asyncPeers.get(peer).withDeadlineAfter(300, TimeUnit.MILLISECONDS)
                 .appendEntries(req, new StreamObserver<AppendResponse>() {
                     @Override public void onNext(AppendResponse resp) {
                         ackFrom(peer, sentAt, resp.getTerm());
@@ -1098,17 +1366,82 @@ public class RaftNode {
                         onAppendResponse(peer, req, resp);
                     }
                     @Override public void onError(Throwable t) {
-                        Status s = Status.fromThrowable(t);
-                        // the cause says what really failed, for example which address did not answer
-                        String cause = s.getCause() == null ? "" : ", " + s.getCause().getMessage();
-                        markPeer(peer, false, s.getCode() + " " + s.getDescription() + cause);
-                        channels.get(peer).resetConnectBackoff();
-                        release(peer);                                 // if it failed wait for the next tick, no hot loop
+                        sendFailed(peer, t);
                     }
                     @Override public void onCompleted() {
                         if (release(peer)) replicateTo(peer);          // did it answered if it still misses entries, send at once
                     }
-                });
+                }));
+    }
+
+    private void sendFailed(String peer, Throwable t) {
+        Status s = Status.fromThrowable(t);
+        // the cause says what really failed, for example which address did not answer
+        String cause = s.getCause() == null ? "" : ", " + s.getCause().getMessage();
+        markPeer(peer, false, s.getCode() + " " + s.getDescription() + cause);
+        channels.get(peer).resetConnectBackoff();
+        release(peer);                                 // if it failed wait for the next tick, no hot loop
+    }
+
+    // must be called while holding the lock
+    private SnapshotRequest nextPiece(String peer) {
+        Transfer t = sending.get(peer);
+        if (t == null) {
+            t = new Transfer(snapshot, 0, LogStorage.crc(snapshot.data()));
+            sending.put(peer, t);
+            print(REPL, peer + " needs entry " + nextIndex.get(peer) + " but our log starts at " + (log.baseIndex() + 1)
+                    + ", we send it our snapshot (up to " + snapshot.lastIndex() + ", " + snapshot.data().length + " bytes)");
+        }
+        byte[] data = t.snapshot().data();
+        int length = Math.min(SNAPSHOT_PIECE_BYTES, data.length - t.offset());
+        return SnapshotRequest.newBuilder()
+                .setTerm(currentTerm)
+                .setLeaderId(nodeId)
+                .setLastIncludedIndex(t.snapshot().lastIndex())
+                .setLastIncludedTerm(t.snapshot().lastTerm())
+                .setOffset(t.offset())
+                .setData(ByteString.copyFrom(data, t.offset(), length))
+                .setDone(t.offset() + length == data.length)
+                .setCrc(t.crc())
+                .build();
+    }
+
+    private void sendPiece(String peer, SnapshotRequest req) {
+        final long sentAt = System.nanoTime();
+        // more time than a heartbeat, for the last piece the follower writes the whole snapshot to its disk
+        Context.ROOT.run(() -> asyncPeers.get(peer).withDeadlineAfter(1000, TimeUnit.MILLISECONDS)
+                .installSnapshot(req, new StreamObserver<SnapshotResponse>() {
+                    @Override public void onNext(SnapshotResponse resp) {
+                        ackFrom(peer, sentAt, resp.getTerm());
+                        markPeer(peer, true, null);
+                        onSnapshotResponse(peer, req, resp);
+                    }
+                    @Override public void onError(Throwable e) {
+                        sendFailed(peer, e);   // the next tick sends the same piece again
+                    }
+                    @Override public void onCompleted() {
+                        if (release(peer)) replicateTo(peer);   // the next piece, or the entries after the snapshot
+                    }
+                }));
+    }
+
+    private synchronized void onSnapshotResponse(String peer, SnapshotRequest req, SnapshotResponse resp) {
+        print(RECV, "<- " + peer + " " + NodeLogger.fmt(resp));
+        if (resp.getTerm() > currentTerm) {
+            stepDownIfNewerTerm(resp.getTerm(), peer);
+        } else if (role != Role.LEADER || currentTerm != req.getTerm()) {
+            return;   // an answer from an old term
+        } else if (resp.getInstalled()) {
+            sending.remove(peer);
+            matchIndex.put(peer, Math.max(matchIndex.get(peer), req.getLastIncludedIndex()));
+            nextIndex.put(peer, matchIndex.get(peer) + 1);
+            print(REPL, peer + " has our snapshot (matchIndex=" + matchIndex.get(peer) + ", nextIndex=" + nextIndex.get(peer) + ")");
+        } else {
+            Transfer t = sending.get(peer);
+            if (t == null || t.snapshot().lastIndex() != req.getLastIncludedIndex()) return;
+            int next = (int) Math.max(0, Math.min(resp.getNextOffset(), t.snapshot().data().length));
+            sending.put(peer, new Transfer(t.snapshot(), next, t.crc()));
+        }
     }
 
     // must not be called while holding the lock from outside
@@ -1132,6 +1465,11 @@ public class RaftNode {
 
     public synchronized String statsReport() {
         return stats.report(nodeId, currentTerm);
+    }
+
+    // for the tests
+    int largestBatch() {
+        return stats.largestBatch();
     }
 
     public synchronized void resetStats() {

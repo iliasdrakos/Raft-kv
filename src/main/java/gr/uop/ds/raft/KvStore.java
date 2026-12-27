@@ -3,6 +3,11 @@ package gr.uop.ds.raft;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.google.protobuf.InvalidProtocolBufferException;
+
+import gr.uop.ds.raft.proto.Session;
+import gr.uop.ds.raft.proto.StoreState;
+
 /**
  * The state machine of a Raft node: a simple key-value store. The Raft log
  * holds the history of commands; this map holds the current state that results
@@ -104,6 +109,34 @@ public class KvStore {
         lastSeq.put(clientId, seq);
         lastResult.put(clientId, result);
         return result;
+    }
+
+    /**
+     * Everything this store holds, for a snapshot. The sessions are part of it, because
+     * without them a retry of an old command would run a second time after a restart.
+     */
+    public byte[] toBytes() {
+        StoreState.Builder b = StoreState.newBuilder().putAllKv(kvmap);
+        for (Map.Entry<String, Long> e : lastSeq.entrySet()) {
+            b.putSessions(e.getKey(), Session.newBuilder()
+                    .setLastSeq(e.getValue()).setLastResult(lastResult.get(e.getKey())).build());
+        }
+        return b.build().toByteArray();
+    }
+
+    /**
+     * Forgets what it has and takes the content of a snapshot.
+     */
+    public void restore(byte[] snapshot) throws InvalidProtocolBufferException {
+        StoreState s = StoreState.parseFrom(snapshot);   // first read all of it, then change the maps
+        kvmap.clear();
+        lastSeq.clear();
+        lastResult.clear();
+        kvmap.putAll(s.getKvMap());
+        s.getSessionsMap().forEach((client, session) -> {
+            lastSeq.put(client, session.getLastSeq());
+            lastResult.put(client, session.getLastResult());
+        });
     }
 
 }

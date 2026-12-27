@@ -1,6 +1,7 @@
 target/
 data/
 logs/
+bench/
 .cluster/
 .mvn/jvm.config
 .mvn/maven.config

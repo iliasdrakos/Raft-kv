@@ -5,6 +5,8 @@ import gr.uop.ds.raft.proto.AppendResponse;
 import gr.uop.ds.raft.proto.CommandRequest;
 import gr.uop.ds.raft.proto.CommandResponse;
 import gr.uop.ds.raft.proto.RaftServiceGrpc;
+import gr.uop.ds.raft.proto.SnapshotRequest;
+import gr.uop.ds.raft.proto.SnapshotResponse;
 import gr.uop.ds.raft.proto.VoteRequest;
 import gr.uop.ds.raft.proto.VoteResponse;
 import io.grpc.stub.StreamObserver;
@@ -66,5 +68,14 @@ public class RaftServiceImpl extends RaftServiceGrpc.RaftServiceImplBase {
     @Override 
     public void preVote(VoteRequest req, StreamObserver<VoteResponse> out) {
         answer(out, () -> node.onPreVote(req), "PreVote");
+    }
+
+    /**
+     * Called by gRPC when the leader sends a piece of its snapshot, because we need entries
+     * that it has already thrown away.
+     */
+    @Override
+    public void installSnapshot(SnapshotRequest req, StreamObserver<SnapshotResponse> out) {
+        answer(out, () -> node.onInstallSnapshot(req), "InstallSnapshot");
     }
 }

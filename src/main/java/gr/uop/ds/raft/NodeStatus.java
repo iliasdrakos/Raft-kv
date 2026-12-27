@@ -17,6 +17,8 @@ public record NodeStatus(
         long lastApplied,
         long lastLogIndex,           // = the log length, as long as we have no snapshots
         long lastLogTerm,            // with lastLogIndex: decides who may win an election
+        long snapshotIndex,          // the snapshot has every entry up to this one, 0 if there is none
+        long logEntries,             // how many entries are still in log.bin
         int kvKeys,
         boolean preVoteEnabled,
         boolean checkQuorumEnabled,

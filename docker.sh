@@ -10,16 +10,20 @@
 # Another file: CONF=cluster7.docker.conf ./docker.sh
 #
 # The log.bin of a node, to test the CRC (after docker compose up -d --build):
-#   ./docker.sh entries <name>      every entry of the node's log.bin and if its CRC is right
+#   ./docker.sh entries <name>      every entry of the node's log.bin and if its CRC is right,
+#                                   and what its snapshot.bin holds
 #   ./docker.sh damage <name> <n|last>
 #                                   stop the node and change one bit of entry n (or of the last one);
 #                                   then docker compose start <name> shows what the node does with it
-#   ./docker.sh reset-log <name>    stop the node and move its log.bin to log.bin.damaged; it starts
-#                                   with an empty log and gets every entry again from the leader
+#   ./docker.sh reset-log <name>    stop the node and move its log.bin and snapshot.bin to *.damaged; it starts
+#                                   with nothing and gets everything again from the leader
+#
+# Snapshots: SNAPSHOT_EVERY=20 ./docker.sh writes a yml where every node takes one every 20 entries (normally 5000)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 CONF=${CONF:-cluster.docker.conf}
+SNAPSHOT_EVERY=${SNAPSHOT_EVERY:-5000}
 YML=docker-compose.yml
 [ -f "$CONF" ] || { echo "no $CONF here: one line per node, name host grpcPort httpPort"; exit 1; }
 
@@ -43,7 +47,7 @@ gen() {
 name: raft-kv                     # the network is raft-kv_default whatever the folder is called (partition.sh)
 
 EOF
-    cat <<'EOF'
+    cat <<EOF
 x-node: &node                     # what every node has in common; each service below takes it with <<: *node
   build: .
   image: raft-kv
@@ -54,6 +58,7 @@ x-node: &node                     # what every node has in common; each service 
       -Draft.httpAddress=0.0.0.0
       -Draft.publicHost=127.0.0.1
       -Draft.heartbeat=100
+      -Draft.snapshotEvery=$SNAPSHOT_EVERY
       -Draft.color=false
       -Dsun.net.inetaddr.ttl=1
     TZ: Europe/Athens             # the logs in our time
@@ -121,7 +126,8 @@ case "${1:-}" in
     known "$2" || { echo "$2 is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
     docker compose stop "$2"
     # safe only while the other nodes have the entries; state.txt stays, so the node keeps its term and vote
-    on_disk_of "$2" sh -c 'if [ -f "$1" ]; then mv "$1" "$1.damaged" && echo "$1 is now log.bin.damaged"; else echo "no $1"; fi' _ "data/$2/log.bin"
+    # both files or none: a log that starts at entry 101 is useless without the snapshot of the first 100
+    on_disk_of "$2" sh -c 'for f in "$1/log.bin" "$1/snapshot.bin"; do if [ -f "$f" ]; then mv "$f" "$f.damaged" && echo "$f is now $f.damaged"; fi; done' _ "data/$2"
     echo "docker compose start $2" ;;
   *)
     echo "usage: ./docker.sh   or   ./docker.sh entries|damage|reset-log <name> ..."; exit 1 ;;

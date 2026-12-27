@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -22,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import gr.uop.ds.raft.proto.CommandResponse;
+import gr.uop.ds.raft.proto.VoteRequest;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.ServerInterceptors;
@@ -40,6 +42,7 @@ class RaftClusterTest {
         System.setProperty("raft.electionMin", "500");
         System.setProperty("raft.electionMax", "1000");
         System.setProperty("raft.color", "false");
+        System.setProperty("raft.snapshotPiece", "40");   // so even a tiny snapshot needs many pieces
     }
 
     private static final long WAIT_MS = 10_000;   // the longest we wait for something that should happen
@@ -278,5 +281,174 @@ class RaftClusterTest {
         assertEquals(last - 1, new LogStorage(dir.resolve(f)).load().size(), "the CRC is wrong, so the last entry is dropped");
         startNode(f);
         await(f + " gets the last entry again", () -> "2".equals(nodes.get(f).localGet("k")));
+    }
+
+    // ---------- a leader that steps down ----------
+
+    // stops one follower and cuts off the other, which misses the last entry, so only the leader can win an election
+    private String onlyTheLeaderCanWin(String leader) throws Exception {
+        String behind = follower(leader);
+        String other = nodes.keySet().stream().filter(id -> !id.equals(leader) && !id.equals(behind)).findFirst().orElseThrow();
+        assertTrue(run(leader, "PUT x 1").getSuccess());
+        faults.get(behind).isolate();
+        assertTrue(run(leader, "PUT y 2").getSuccess());   // the leader and the other one are a majority
+        stopNode(other);
+        return behind;
+    }
+
+    // a candidate with a newer term but without our entries, the leader steps down and does not vote for it
+    private void depose(String leader, String candidate) {
+        RaftNode node = nodes.get(leader);
+        long newer = node.snapshot().term() + 1;
+        node.onRequestVote(VoteRequest.newBuilder().setTerm(newer).setCandidateId(candidate).build());
+        assertEquals(RaftNode.Role.FOLLOWER, node.snapshot().role());
+    }
+
+    @Test
+    void leaderThatStepsDownCanWinAgain() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        Thread.sleep(1100);   // more than the longest election timeout, a leader does not need its timer
+        String behind = onlyTheLeaderCanWin(leader);
+
+        depose(leader, behind);
+        faults.get(behind).off();
+
+        await(leader + " is the leader again", () -> leader.equals(agreedLeader()));
+    }
+
+    @Test
+    void readIsNotAnsweredInALaterTerm() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        String behind = onlyTheLeaderCanWin(leader);
+        List<CommandResponse> answer = new ArrayList<>();
+        Thread read = new Thread(() -> answer.add(nodes.get(leader).readIndexGet("x")));
+        read.start();   // it waits, nobody can confirm that we are still the leader
+        Thread.sleep(50);
+
+        depose(leader, behind);
+        faults.get(behind).off();
+        read.join();
+
+        // even if the same node wins again in time, somebody else may have been the leader in between
+        assertFalse(answer.get(0).getSuccess(), "the read started in an older term, but it got " + answer.get(0).getResult());
+    }
+
+    // ---------- snapshots ----------
+
+    @Test
+    void restartWithASnapshotDoesNotNeedTheLeader() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        for (int i = 1; i <= 20; i++) assertTrue(run(leader, "PUT k" + i + " " + i).getSuccess());
+        String f = follower(leader);
+        await(f + " has k20", () -> "20".equals(nodes.get(f).localGet("k20")));
+        nodes.get(f).takeSnapshotNow();
+        assertEquals(0, nodes.get(f).snapshot().logEntries(), "the snapshot has everything, so the log is empty");
+
+        for (String id : List.copyOf(nodes.keySet())) stopNode(id);
+        startNode(f);   // alone, there is no leader to tell it what is committed
+
+        assertEquals("20", nodes.get(f).localGet("k20"), "without a snapshot a node knows nothing until a leader speaks to it");
+        assertEquals(21, nodes.get(f).snapshot().lastApplied());   // the NOOP and 20 PUTs
+    }
+
+    @Test
+    void followerThatIsTooFarBehindGetsTheSnapshot() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        assertTrue(run(leader, "PUT old 1").getSuccess());
+        String f = follower(leader);
+        await(f + " has old", () -> "1".equals(nodes.get(f).localGet("old")));
+
+        stopNode(f);
+        assertTrue(run(leader, "DEL old").getSuccess());
+        for (int i = 1; i <= 30; i++) assertTrue(run(leader, "PUT k" + i + " " + i).getSuccess());
+        nodes.get(leader).takeSnapshotNow();   // the entries that f needs are gone now
+        assertTrue(run(leader, "PUT after 1").getSuccess());
+        startNode(f);
+
+        await(f + " has the entry after the snapshot", () -> "1".equals(nodes.get(f).localGet("after")));
+        assertEquals("30", nodes.get(f).localGet("k30"));
+        assertNull(nodes.get(f).localGet("old"), "it was deleted while " + f + " was down");
+        assertEquals(nodes.get(leader).snapshot().snapshotIndex(), nodes.get(f).snapshot().snapshotIndex());
+    }
+
+    @Test
+    void snapshotArrivesEvenWhenHalfOfThePiecesAreLost() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        String f = follower(leader);
+        stopNode(f);
+        for (int i = 1; i <= 30; i++) assertTrue(run(leader, "PUT k" + i + " " + i).getSuccess());
+        nodes.get(leader).takeSnapshotNow();
+        startNode(f);
+        faults.get(f).drop(50);
+        await(f + " has k30", () -> "30".equals(nodes.get(f).localGet("k30")));
+    }
+
+    @Test
+    void nodesTakeSnapshotsByThemselves() throws Exception {
+        startCluster("a", "b", "c");
+        for (RaftNode n : nodes.values()) n.setSnapshotEvery(10, 3);
+        String leader = waitForLeader();
+        for (int i = 1; i <= 35; i++) assertTrue(run(leader, "INCR n").getSuccess());
+        await("every node has n = 35", () -> nodes.values().stream().allMatch(n -> "35".equals(n.localGet("n"))));
+        for (RaftNode n : nodes.values()) {
+            NodeStatus s = n.snapshot();
+            assertTrue(s.snapshotIndex() >= 30, s.id() + " has a snapshot up to " + s.snapshotIndex());
+            assertTrue(s.logEntries() <= 13, s.id() + " still has " + s.logEntries() + " entries, it should be 3 and the new ones");
+        }
+    }
+
+    // ---------- many clients together ----------
+
+    @Test
+    void manyClientsTogetherLoseNothing() throws Exception {
+        startCluster("a", "b", "c");
+        String leader = waitForLeader();
+        String f = follower(leader);   // through a follower, so the commands reach the leader by gRPC
+        assertTrue(run(f, "PUT ready 1").getSuccess());   // the first one waits until the connection to the leader is open
+        AtomicInteger ok = new AtomicInteger();
+        List<Thread> clients = new ArrayList<>();
+        for (int c = 0; c < 20; c++) {
+            Thread t = new Thread(() -> {
+                for (int i = 0; i < 20; i++) {
+                    if (nodes.get(f).execute("INCR n").getSuccess()) ok.incrementAndGet();
+                    nodes.get(f).execute("GET n");   // a read sends heartbeats from the thread of its gRPC call
+                }
+            });
+            clients.add(t);
+            t.start();
+        }
+        for (Thread t : clients) t.join();
+
+        assertEquals(400, ok.get(), "every command got the answer OK");
+        await("n = 400 on every node", () -> nodes.values().stream().allMatch(n -> "400".equals(n.localGet("n"))));
+        // the answer to a client must not cancel the message that is on its way to the slower follower
+        List<String> cancelled = nodes.get(leader).eventsAfter(0).stream()
+                .map(NodeLogger.Event::message).filter(m -> m.contains("CANCELLED")).toList();
+        assertEquals(List.of(), cancelled);
+    }
+
+    @Test
+    void commandsThatArriveWhileTheDiskIsBusyShareTheNextFsync() throws Exception {
+        startCluster("a", "b", "c");
+        RaftNode leader = nodes.get(waitForLeader());
+        assertTrue(run(leader.getNodeId(), "PUT ready 1").getSuccess());
+        List<Thread> clients = new ArrayList<>();
+        synchronized (leader) {   // the node holds its lock during an fsync, so this is a very slow disk
+            for (int c = 0; c < 30; c++) {
+                Thread t = new Thread(() -> leader.submit("INCR n"));
+                clients.add(t);
+                t.start();
+            }
+            Thread.sleep(300);   // all of them arrive meanwhile
+        }
+        for (Thread t : clients) t.join();
+        await("n = 30", () -> "30".equals(leader.localGet("n")));
+        // the log writer already had a few in its hands, all the others must be together in the next one
+        assertTrue(leader.largestBatch() >= 20, "the largest batch had only " + leader.largestBatch() + " of the 30 commands");
     }
 }

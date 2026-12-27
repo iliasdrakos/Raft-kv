@@ -876,7 +876,8 @@ function drawDetails() {
       <tr><td>role</td><td><span class="badge" style="background:${roleColor(v)}">${s.role}</span> term ${s.term}</td></tr>
       <tr><td>leader</td><td>${s.leader ?? '<span class="warn">none</span>'}${s.leaderlessMs > 0 ? ' · <span class="warn">for ' + fmtMs(s.leaderlessMs) + '</span>' : ''}</td></tr>
       <tr><td>voted for</td><td>${s.votedFor ?? 'none'}</td></tr>
-      <tr><td>log</td><td>last ${s.lastLogIndex}/t${s.lastLogTerm}</td></tr>
+      <tr><td>log</td><td>last ${s.lastLogIndex}/t${s.lastLogTerm} · ${s.logEntries} entries on disk</td></tr>
+      <tr><td>snapshot</td><td>${s.snapshotIndex ? 'up to ' + s.snapshotIndex : 'none'}</td></tr>
       <tr><td>commit</td><td>${s.commitIndex} · applied ${s.lastApplied} · ${s.kvKeys} keys</td></tr>
       <tr><td>election</td><td>${s.lastElection}</td></tr>
       <tr><td>faults</td><td>${v.faults ?? ''}</td></tr>

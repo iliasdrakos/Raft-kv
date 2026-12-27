@@ -16,7 +16,8 @@ import gr.uop.ds.raft.proto.LogEntry;
 /**
  * Looks inside the log.bin of a node, to test and show the CRC.
  *
- *   LogTool show   data/tripoli/log.bin          every entry, the byte where it starts and if its CRC is right
+ *   LogTool show   data/tripoli/log.bin          every entry, the byte where it starts and if its CRC is right,
+ *                                                and the snapshot.bin of the same folder
  *   LogTool damage data/tripoli/log.bin 3        change one bit in the command of entry 3
  *   LogTool damage data/tripoli/log.bin last     the same for the last entry
  *
@@ -43,6 +44,7 @@ public class LogTool {
     }
 
     static void show(Path file) throws IOException {
+        showSnapshot(file.resolveSibling("snapshot.bin"));
         if (!Files.exists(file)) {
             System.out.println(file + " does not exist yet, the node has not written any entry");
             return;
@@ -65,6 +67,19 @@ public class LogTool {
         }
         if (s.tail() != null) System.out.println("  the end of the file is not a whole entry, " + s.tail());
         System.out.println(verdict(s));
+    }
+
+    private static void showSnapshot(Path file) {
+        if (!Files.exists(file)) return;
+        try {
+            Snapshot s = new SnapshotStorage(file.toAbsolutePath().getParent()).load();
+            KvStore kv = new KvStore();
+            kv.restore(s.data());
+            System.out.printf("%s: CRC ok, the result of entries 1 to %d (last term %d), %d keys, %d bytes%n",
+                    file, s.lastIndex(), s.lastTerm(), kv.size(), Files.size(file));
+        } catch (IOException e) {
+            System.out.println(e.getMessage());
+        }
     }
 
     static void damage(Path file, String which) throws IOException {

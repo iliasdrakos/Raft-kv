@@ -29,6 +29,11 @@ public final class Stats {
     private long commitLatencySumMs;
     private long commitLatencyMaxMs;
 
+    // group commit, how many client commands shared one fsync (only on the leader)
+    private long fsyncs;
+    private long commandsWritten;
+    private int largestBatch;
+
     public Stats() {
         reset(false);
     }
@@ -48,6 +53,9 @@ public final class Stats {
         commitLatencySumMs = 0;
         commitLatencyMaxMs = 0;
         preVoteFailed = 0;
+        fsyncs = 0;
+        commandsWritten = 0;
+        largestBatch = 0;
     }
 
     public synchronized void electionStarted() {
@@ -94,6 +102,17 @@ public final class Stats {
         appendedAt.put(index, System.currentTimeMillis());
     }
 
+    /** The leader wrote this many client commands with one fsync. */
+    public synchronized void wrote(int commands) {
+        fsyncs++;
+        commandsWritten += commands;
+        largestBatch = Math.max(largestBatch, commands);
+    }
+
+    public synchronized int largestBatch() {
+        return largestBatch;
+    }
+
     /** The entry at this index was committed and applied. */
     public synchronized void applied(long index) {
         Long t = appendedAt.remove(index);
@@ -130,6 +149,10 @@ public final class Stats {
         } else {
             sb.append(String.format(" commits as leader   : %d (latency average %d ms, max %d ms)%n",
                     commits, commitLatencySumMs / commits, commitLatencyMaxMs));
+        }
+        if (fsyncs > 0) {
+            sb.append(String.format(" fsyncs as leader    : %d for %d commands (average %.1f, most %d together)%n",
+                    fsyncs, commandsWritten, (double) commandsWritten / fsyncs, largestBatch));
         }
         sb.append("------------------------------------------------------");
         return sb.toString();

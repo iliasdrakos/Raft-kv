@@ -62,7 +62,7 @@ public class LogStorage {
     public List<LogEntry> load() throws IOException {
         List<LogEntry> result = new ArrayList<>();
         if (!Files.exists(file)) return result;
-        byte[] all = Files.readAllBytes(file);   // the log is small, it has no snapshots yet
+        byte[] all = Files.readAllBytes(file);   // the snapshots keep the log small
         if (all.length == 0) return result;
         if (!startsWithMagic(all)) {
             if (all.length < 4 && isStartOfMagic(all)) {
@@ -182,8 +182,12 @@ public class LogStorage {
     }
 
     static int crc(byte[] data) {
+        return crc(data, 0, data.length);
+    }
+
+    static int crc(byte[] data, int from, int length) {
         CRC32C c = new CRC32C();   // the same CRC as etcd and Kafka use, and the CPU can compute it fast
-        c.update(data);
+        c.update(data, from, length);
         return (int) c.getValue();
     }
 

@@ -25,6 +25,7 @@ import io.grpc.ServerInterceptors;
  *   GET key            linearizable read (ReadIndex, or through the log with -Draft.readIndex=false)
  *   LGET key           local read from this node's KvStore: fast, but may be stale
  *   STATUS, LOG        the state of this node / every entry of the log
+ *   SNAPSHOT           take a snapshot now, normally it happens every -Draft.snapshotEvery entries
  *   FAULT, CRASH       fault injection
  */
 public class Raft {
@@ -120,6 +121,7 @@ public class Raft {
                 }
                 case "STATUS" -> System.out.println(formatStatus(node.snapshot(), faults.describe()));
                 case "LOG" -> System.out.println(node.logView());
+                case "SNAPSHOT" -> System.out.println("[" + nodeId + "] " + node.takeSnapshotNow());
                 case "STATS" -> {
                     if ("reset".equalsIgnoreCase(arg)) {
                         node.resetStats();
@@ -295,7 +297,8 @@ public class Raft {
         sb.append(String.format(" role     : %-10s term     : %d%n", s.role(), s.term()));
         sb.append(String.format(" leader   : %-10s votedFor : %s%n",
                 s.leader() == null ? "unknown" : s.leader(), s.votedFor() == null ? "none" : s.votedFor()));
-        sb.append(String.format(" log      : %d entries (last %d/t%d)%n", s.lastLogIndex(), s.lastLogIndex(), s.lastLogTerm()));
+        sb.append(String.format(" log      : %d entries (last %d/t%d)%n", s.logEntries(), s.lastLogIndex(), s.lastLogTerm()));
+        sb.append(s.snapshotIndex() == 0 ? " snapshot : none\n" : " snapshot : up to " + s.snapshotIndex() + "\n");
         sb.append(String.format(" commit   : %-10d applied  : %d%n", s.commitIndex(), s.lastApplied()));
         sb.append(String.format(" kv store : %d keys%n", s.kvKeys()));
         sb.append(" faults   : ").append(faults).append('\n');
@@ -329,6 +332,7 @@ public class Raft {
                 LGET key                             local read, may be stale
                 RETRY                                the last command again, with the same seq
                 STATUS | LOG | EVENTS | STATS [reset]
+                SNAPSHOT                             take one now and empty the log up to it
                 BENCH [n] | BENCHGET [n]
                 FAULT isolate [s] | drop N | delay MS | noreply | partition a,b,... | off
                 CRASH

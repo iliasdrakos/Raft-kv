@@ -56,9 +56,40 @@ message AppendResponse {
   int64 conflictIndex = 3; // the index the leader should try next. 0 = no hint.
 }
 
+// leader -> a follower that needs entries the leader has already thrown away
+// a big snapshot goes in many of these, one after the other
+message SnapshotRequest {
+  int64  term                = 1;
+  string leader_id           = 2;
+  int64  last_included_index = 3;   // the snapshot has the result of every entry up to this one
+  int64  last_included_term  = 4;
+  int64  offset              = 5;   // where this piece starts
+  bytes  data                = 6;
+  bool   done                = 7;   // this is the last piece
+  fixed32 crc                = 8;   // CRC32C of the whole snapshot, not only of this piece
+}
+
+message SnapshotResponse {
+  int64 term        = 1;
+  int64 next_offset = 2;   // how many bytes the follower has, so the leader knows what to send next
+  bool  installed   = 3;   // the follower has everything up to last_included_index
+}
+
+// what a snapshot holds, the whole KvStore of a node
+message StoreState {
+  map<string, string>  kv       = 1;
+  map<string, Session> sessions = 2;   // without them a retry after a restart would run twice
+}
+
+message Session {
+  int64  last_seq    = 1;
+  string last_result = 2;
+}
+
 service RaftService {
   rpc RequestVote   (VoteRequest)   returns (VoteResponse);
   rpc PreVote (VoteRequest) returns (VoteResponse);
   rpc AppendEntries (AppendRequest) returns (AppendResponse);
   rpc ClientCommand (CommandRequest) returns (CommandResponse);
+  rpc InstallSnapshot (SnapshotRequest) returns (SnapshotResponse);
 }

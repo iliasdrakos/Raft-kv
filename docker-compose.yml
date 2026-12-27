@@ -16,6 +16,7 @@ x-node: &node                     # what every node has in common; each service 
       -Draft.httpAddress=0.0.0.0
       -Draft.publicHost=127.0.0.1
       -Draft.heartbeat=100
+      -Draft.snapshotEvery=5000
       -Draft.color=false
       -Dsun.net.inetaddr.ttl=1
     TZ: Europe/Athens             # the logs in our time

@@ -14,7 +14,7 @@
 
 | Λειτουργία | Κατάσταση |
 |---|---|
-| Επικοινωνία κόμβων με gRPC / Protobuf (`RequestVote`, `PreVote`, `AppendEntries`, `ClientCommand`) | Ολοκληρώθηκε |
+| Επικοινωνία κόμβων με gRPC / Protobuf (`RequestVote`, `PreVote`, `AppendEntries`, `InstallSnapshot`, `ClientCommand`) | Ολοκληρώθηκε |
 | Leader election (terms, τυχαίο election timeout, πλειοψηφία) | Ολοκληρώθηκε |
 | Heartbeats και failover όταν πέσει ο leader | Ολοκληρώθηκε |
 | Αποθήκευση `currentTerm` / `votedFor` στον δίσκο (ατομική εγγραφή με fsync) | Ολοκληρώθηκε |
@@ -42,7 +42,9 @@
 | Διαμέριση που φαίνεται ολόκληρη στο dashboard, και διακοπές ανά σύνδεση | Ολοκληρώθηκε |
 | **CRC32C** σε κάθε εγγραφή του `log.bin`: ένα μισογραμμένο τέλος κόβεται, μια αλλοιωμένη εγγραφή πιο μέσα σταματά τον κόμβο | Ολοκληρώθηκε |
 | Integration tests: cluster 3 κόμβων σε ένα JVM (εκλογή, πτώση leader, διαμέριση, restart) | Ολοκληρώθηκε |
-| Snapshots / log compaction, benchmarks 3/5/7 κόμβων | Προγραμματισμένο |
+| **Snapshots και log compaction**: το `log.bin` δεν μεγαλώνει για πάντα, και ένας κόμβος που έμεινε πολύ πίσω παίρνει το snapshot του leader (`InstallSnapshot`) | Ολοκληρώθηκε |
+| **Group commit**: όσες εντολές περιμένουν γράφονται μαζί, με ένα fsync | Ολοκληρώθηκε |
+| **Benchmarks** με ένα script (`bench.sh`): 3/5/7 κόμβοι, αυξανόμενοι clients, αναγνώσεις, ανάκαμψη με και χωρίς snapshots | Ολοκληρώθηκε |
 
 ---
 
@@ -90,6 +92,8 @@
 | Client sessions | Ένα retry μετά από timeout δεν εφαρμόζει την εντολή δεύτερη φορά | Ongaro, §6.3 |
 | ReadIndex | Linearizable ανάγνωση χωρίς εγγραφή στο log (2 φορές πιο γρήγορη από GET μέσω log) | Ongaro, §6.4 |
 | Hint στην απόρριψη | Ένας follower που έχει μείνει πίσω συγχρονίζεται σε ένα βήμα, αντί για ένα RPC ανά entry | Ongaro & Ousterhout, §5.3 |
+| Snapshots, `InstallSnapshot` | Το log μένει μικρό: κάθε κόμβος σώζει μόνος του το KvStore (μαζί με τις sessions) και πετά τις εγγραφές που το έφτιαξαν | Ongaro & Ousterhout, §7 |
+| Group commit | Πολλοί clients μοιράζονται το κόστος ενός fsync | Ongaro, §10.2 |
 
 ---
 
@@ -145,6 +149,7 @@ raft-kv/
 ├── docker-compose.yml                   οι 5 κόμβοι ως containers, ο καθένας με δικό του volume
 ├── cluster.docker.conf                  το cluster.conf μέσα στο Docker
 ├── partition.sh                         διαμέριση δικτύου στο Docker
+├── bench.sh                             οι μετρήσεις: throughput, αναγνώσεις, ανάκαμψη (αποτελέσματα στο bench/)
 ├── src/main/proto/raft.proto            το συμβόλαιο: μηνύματα και RPC
 ├── src/main/java/gr/uop/ds/raft/
 │   ├── Raft.java                        main: ξεκινάει gRPC server + κόμβο, διαβάζει εντολές από το terminal
@@ -154,6 +159,8 @@ raft-kv/
 │   ├── RaftLog.java                     το log και οι κανόνες του (consistency check, συγκρούσεις)
 │   ├── LogStorage.java                  αποθήκευση του log στον δίσκο (log.bin, με CRC32C ανά εγγραφή)
 │   ├── LogTool.java                     δείχνει τις εγγραφές του log.bin και αλλάζει ένα bit, για δοκιμή του CRC
+│   ├── Snapshot.java                    το KvStore σε ένα σημείο του log
+│   ├── SnapshotStorage.java             αποθήκευση του snapshot στον δίσκο (snapshot.bin, με CRC32C)
 │   ├── PersistentState.java             αποθήκευση currentTerm / votedFor (tmp + fsync + atomic move)
 │   ├── KvStore.java                     η state machine: key-value store με client sessions
 │   ├── FaultInjector.java               fault injection σε επίπεδο gRPC (isolate, drop, delay, noreply)
@@ -161,19 +168,21 @@ raft-kv/
 │   ├── NodeStatus.java                  στιγμιότυπο της κατάστασης ενός κόμβου (STATUS και dashboard)
 │   ├── Stats.java                       μετρήσεις για την εντολή STATS
 │   ├── RaftClient.java                  ξεχωριστός gRPC client: ταυτόχρονοι clients, ιστορικό CSV
+│   ├── RaftBench.java                   μετρά throughput και latency με πολλούς clients (το καλεί το bench.sh)
 │   ├── LinearizabilityChecker.java      checker linearizability (Wing & Gong + Lowe)
 │   └── admin/                           HTTP API του dashboard (DashboardServer, AdminController, dto/)
 ├── src/main/resources/static/dashboard.html   η σελίδα του dashboard
 ├── src/main/resources/static/sw.js           κρατά αντίγραφο της σελίδας στον browser
 └── src/test/java/gr/uop/ds/raft/
-    ├── RaftLogTest.java                 14 tests
-    ├── KvStoreTest.java                 15 tests
+    ├── RaftLogTest.java                 23 tests
+    ├── KvStoreTest.java                 17 tests
     ├── LogStorageTest.java              9 tests
+    ├── SnapshotStorageTest.java         6 tests
     ├── LinearizabilityCheckerTest.java  12 tests
-    └── RaftClusterTest.java             7 integration tests
+    └── RaftClusterTest.java             15 integration tests
 ```
 
-Κάθε κόμβος κρατά την κατάστασή του στο `data/<όνομα>/` (`state.txt`, `log.bin`). Για καθαρή εκκίνηση: `./cluster.sh clean` (σβήνει `data/` και `logs/`).
+Κάθε κόμβος κρατά την κατάστασή του στο `data/<όνομα>/` (`state.txt`, `log.bin`, `snapshot.bin`). Για καθαρή εκκίνηση: `./cluster.sh clean` (σβήνει `data/` και `logs/`).
 
 ---
 
@@ -328,10 +337,11 @@ korinthos   127.0.0.1   50055   8085
 | `./cluster.sh cmd <όνομα> ΕΝΤΟΛΗ` | Η εντολή πάει στον κόμβο σαν να γράφτηκε στο δικό του terminal, π.χ. `cmd tripoli STATUS`, `cmd sparti BENCH 500`. Τυπώνει την απάντηση του κόμβου και επιστρέφει. |
 | `./cluster.sh logs [όνομα]` | Παρακολούθηση των logs όλων ή ενός κόμβου |
 | `./cluster.sh clean` | Σταματά τους κόμβους και σβήνει `data/` και `logs/`: εντελώς νέο cluster |
+| `./cluster.sh clean-bench` | Καθαρίζει τον φάκελο `bench/` εντελώς |
 | `./cluster.sh build` | Μόνο compile (`mvn compile` και η λίστα με τα jars). Δεν ξεκινά κόμβους. |
 | `./cluster.sh entries <όνομα>` | Οι εγγραφές του `data/<όνομα>/log.bin`, με το byte όπου αρχίζει η καθεμία και αν το CRC της είναι σωστό. Στο τέλος λέει τι θα κάνει ο κόμβος με το αρχείο όταν ξεκινήσει. |
 | `./cluster.sh damage <όνομα> <n\|last>` | Σταματά τον κόμβο και αλλάζει **ένα bit** στην εντολή της εγγραφής n (ή της τελευταίας), π.χ. το `PUT x 5` γίνεται `PUT x 4`. Μετά, το `./cluster.sh start <όνομα>` δείχνει τι κάνει ο κόμβος (βλ. «Δοκιμή του CRC»). |
-| `./cluster.sh reset-log <όνομα>` | Σταματά τον κόμβο και μετονομάζει το `log.bin` σε `log.bin.damaged`. Ο κόμβος ξεκινά με άδειο log και παίρνει όλες τις εγγραφές από τον leader. |
+| `./cluster.sh reset-log <όνομα>` | Σταματά τον κόμβο και μετονομάζει τα `log.bin` και `snapshot.bin` σε `*.damaged`. Ο κόμβος ξεκινά άδειος και παίρνει τα πάντα από τον leader: τις εγγραφές, ή το snapshot αν ο leader τις έχει ήδη πετάξει. |
 | `./cluster.sh` | Βοήθεια |
 
 Οι κόμβοι τρέχουν σε δικό τους session (`setsid`): συνεχίζουν και όταν κλείσει το terminal, ώσπου να δώσεις `./cluster.sh stop`.
@@ -362,7 +372,7 @@ MAVEN_OPTS="-Xmx256m -XX:+UseSerialGC" mvn -q exec:java "-Dexec.mainClass=gr.uop
 
 Με `exec:java` ο κόμβος τρέχει μέσα στη JVM του Maven, γι' αυτό η μνήμη μπαίνει στο `MAVEN_OPTS` και όχι στα `-D...`. Για log σε αρχείο, πρόσθεσε στο τέλος `"-Draft.color=false" 2>&1 | tee -a logs/tripoli.log`. Ξεκίνα πειράματα αφού **όλοι** οι κόμβοι τυπώσουν `dashboard API on ...`.
 
-**Tests:** `mvn test` (57 tests). Τα 7 του `RaftClusterTest` ξεκινούν cluster 3 κόμβων μέσα στο ίδιο JVM, σε ελεύθερες θύρες και προσωρινούς φακέλους, άρα δεν πειράζουν ένα cluster που τρέχει ήδη.
+**Tests:** `mvn test` (82 tests). Τα 15 του `RaftClusterTest` ξεκινούν cluster 3 κόμβων μέσα στο ίδιο JVM, σε ελεύθερες θύρες και προσωρινούς φακέλους, άρα δεν πειράζουν ένα cluster που τρέχει ήδη.
 
 ### 4. Με Docker Compose
 
@@ -391,7 +401,8 @@ Dashboard: `http://127.0.0.1:<http_port_που_έχεις_βάλει_στο_conf
 | `docker compose down -v` | Το ίδιο, αλλά σβήνει και τα δεδομένα: εντελώς νέο cluster από το term 0 |
 | `./docker.sh entries <όνομα>` | Οι εγγραφές του `log.bin` του κόμβου και αν το CRC τους είναι σωστό. Τρέχει σε δικό του προσωρινό container, πάνω στο volume του κόμβου, οπότε δουλεύει και όταν ο κόμβος είναι σταματημένος. |
 | `./docker.sh damage <όνομα> <n\|last>` | Σταματά τον κόμβο και αλλάζει ένα bit στην εγγραφή n (ή στην τελευταία). Μετά: `docker compose start <όνομα>` και `docker compose logs --tail 20 <όνομα>`. |
-| `./docker.sh reset-log <όνομα>` | Σταματά τον κόμβο και μετονομάζει το `log.bin` σε `log.bin.damaged`, για να ξεκινήσει με άδειο log |
+| `./docker.sh reset-log <όνομα>` | Σταματά τον κόμβο και μετονομάζει τα `log.bin` και `snapshot.bin` σε `*.damaged`, για να ξεκινήσει άδειος |
+| `SNAPSHOT_EVERY=20 ./docker.sh` | Γράφει το `docker-compose.yml` με snapshot κάθε 20 εγγραφές (κανονικά 5000), για επίδειξη. Μετά `docker compose up -d`. |
 
 Οι εντολές προς έναν κόμβο δίνονται και από το **Terminal** του dashboard. Εναλλακτικά, μπορείς να συνδεθείς στο terminal του ίδιου του κόμβου με `docker attach --sig-proxy=false <όνομα>` (στο Git Bash: `winpty docker attach --sig-proxy=false <όνομα>`). Το Ctrl+C αποσυνδέει χωρίς να σταματήσει τον κόμβο.
 
@@ -405,6 +416,21 @@ docker compose logs --tail 20 sparti
 ```
 
 Ο κόμβος **δεν ξεκινά** (`log.bin is damaged at byte ... the node does not start`), γιατί η εγγραφή μπορεί να είναι committed και δεν επιτρέπεται να χαθεί σιωπηλά. Οι υπόλοιποι συνεχίζουν. Με `./docker.sh reset-log sparti` και `docker compose start sparti` ο κόμβος ξεκινά με άδειο log και παίρνει ξανά τις εγγραφές από τον leader. Ο leader γράφει τότε `WARNING sparti lost entries it had confirmed`: θυμόταν ότι ο sparti τις είχε, και τις στέλνει ξανά. Με `damage sparti last` αλλάζει η **τελευταία** εγγραφή: ο κόμβος την πετά με `[WARNING]`, ξεκινά, και την παίρνει ξανά από τον leader, γιατί μια χαλασμένη τελευταία εγγραφή μοιάζει με append που κόπηκε από crash. Χωρίς το CRC, το `PUT x 4` θα διαβαζόταν σαν σωστή εγγραφή. Με το `cluster.sh` οι εντολές είναι ίδιες: `./cluster.sh entries|damage|reset-log` και `./cluster.sh start sparti`. Στο Docker χρειάζεται ένα `docker compose up -d --build` μετά από κάθε αλλαγή στον κώδικα, γιατί οι εντολές τρέχουν από το image.
+
+**Δοκιμή των snapshots.** Με έναν κόμβο που **δεν** είναι leader (εδώ ο `sparti`) και μερικές εγγραφές:
+
+```bash
+docker compose stop sparti          # ο sparti μένει πίσω
+```
+
+Από το Terminal του dashboard γράψε μερικά `PUT`. Μετά, στο terminal του leader (`docker attach --sig-proxy=false <leader>`), δώσε `SNAPSHOT`: ο leader σώζει το KvStore του και αδειάζει το log του, άρα δεν έχει πια τις εγγραφές που λείπουν από τον `sparti`.
+
+```bash
+docker compose start sparti
+docker compose logs --tail 30 sparti
+```
+
+Ο leader γράφει `sparti needs entry ... but our log starts at ..., we send it our snapshot`, και ο sparti `INSTALLED the snapshot of ...: applied ... in one step`. Το `./docker.sh entries sparti` δείχνει μετά το περιεχόμενο του `snapshot.bin` και τις εγγραφές που έμειναν στο `log.bin`. Χωρίς Docker: `./cluster.sh cmd <leader> SNAPSHOT`, `./cluster.sh stop|start sparti`, `./cluster.sh entries sparti`.
 
 **Τα αρχεία:**
 
@@ -447,7 +473,7 @@ docker compose logs --tail 20 sparti
 Κάθε μηχανισμός μπορεί να κλείσει, ώστε να φαίνεται στα πειράματα τι ακριβώς προσφέρει. Οι διακόπτες δίνονται στην εκκίνηση με `-D...`, π.χ. `"-Draft.checkQuorum=false"`. Με το script μπαίνουν στο `RAFT_OPTS`. Η γραμμή `timing:` στην αρχή του log δείχνει τι ισχύει, π.χ.:
 
 ```
-timing: heartbeat=100 ms, election timeout=1500-3000 ms, pre-vote=on, check-quorum=on, read-index=on, unsafe-reads=false
+timing: heartbeat=100 ms, election timeout=1500-3000 ms, pre-vote=on, check-quorum=on, read-index=on, unsafe-reads=false, snapshot-every=5000, max-batch=1000
 ```
 
 Αν ένας διακόπτης γραφτεί λάθος (π.χ. `checkQuorm`), αγνοείται χωρίς μήνυμα. Γι' αυτό η γραμμή `timing:` αξίζει έλεγχο πριν από κάθε πείραμα.
@@ -467,6 +493,16 @@ timing: heartbeat=100 ms, election timeout=1500-3000 ms, pre-vote=on, check-quor
 |---|---|---|---|
 | `raft.heartbeat` | `500` | Κάθε πόσο ο leader στέλνει heartbeat | Στα πειράματα 100. Μικρότερο σημαίνει πιο γρήγορη ανίχνευση και μικρότερη ουρά, αλλά περισσότερα μηνύματα. |
 | `raft.electionMin` / `raft.electionMax` | `1500` / `3000` | Όρια του τυχαίου election timeout | Πρέπει να είναι πολύ μεγαλύτερα από το heartbeat και τον χρόνο ενός RPC (Raft §5.6). |
+
+**Log, snapshots και μετρήσεις** (στους κόμβους):
+
+| Διακόπτης | Default | Τι ορίζει |
+|---|---|---|
+| `raft.snapshotEvery` | `5000` | Κάθε πόσες νέες εγγραφές ο κόμβος παίρνει snapshot. `0`: ποτέ, το log μεγαλώνει για πάντα. |
+| `raft.snapshotKeep` | το 1/10 του `snapshotEvery` | Πόσες εγγραφές πριν από το snapshot μένουν στο log, ώστε ένας follower που είναι λίγο πίσω να πάρει αυτές και όχι ολόκληρο το snapshot |
+| `raft.snapshotPiece` | `524288` | Πόσα bytes έχει κάθε κομμάτι του `InstallSnapshot` |
+| `raft.maxBatch` | `1000` | Πόσες εντολές μοιράζονται το πολύ ένα fsync (group commit). `1`: κάθε εντολή με το δικό της. |
+| `raft.quiet` | `false` | `true`: χωρίς μια γραμμή στο log για κάθε εντολή. Μόνο για μετρήσεις, γιατί το τύπωμα κοστίζει περισσότερο από τη δουλειά του Raft. |
 
 **Cluster και dashboard** (στους κόμβους και στον `RaftClient`, ίδια τιμή σε όλους):
 
@@ -514,7 +550,8 @@ timing: heartbeat=100 ms, election timeout=1500-3000 ms, pre-vote=on, check-quor
 | `GET key` | Linearizable ανάγνωση (ReadIndex ή μέσω log) |
 | `LGET key` | Τοπική ανάγνωση: γρήγορη, αλλά μπορεί να είναι παλιά |
 | `STATUS` / `LOG` | Κατάσταση του κόμβου / περιεχόμενο του log |
-| `STATS [reset]` | Μετρήσεις του κόμβου: εκλογές, παραιτήσεις, χρόνος χωρίς leader, latency του commit |
+| `SNAPSHOT` | Snapshot τώρα, χωρίς να μείνει καμία εγγραφή πριν από αυτό. Κανονικά γίνεται μόνο του, κάθε `raft.snapshotEvery` εγγραφές. |
+| `STATS [reset]` | Μετρήσεις του κόμβου: εκλογές, παραιτήσεις, χρόνος χωρίς leader, latency του commit, πόσες εντολές μοιράστηκαν κάθε fsync |
 | `BENCH [n]` / `BENCHGET [n]` | n εγγραφές / n εγγραφές και αναγνώσεις στη σειρά, με latency και throughput |
 | `FAULT isolate [s]` | Απομόνωση του κόμβου (όλα τα RPC προς και από αυτόν χάνονται) |
 | `FAULT drop N` | Χάνεται το N% των RPC |
@@ -540,6 +577,21 @@ java -cp target/classes gr.uop.ds.raft.LinearizabilityChecker logs/history.csv
 
 ---
 
+## Μετρήσεις: `bench.sh`
+
+```bash
+./bench.sh throughput     # εντολές/s και latency για 3, 5 και 7 κόμβους ενώ αυξάνονται οι clients, με και χωρίς group commit
+./bench.sh reads          # 3 κόμβοι, με 0, 50 και 100% αναγνώσεις
+./bench.sh recovery       # πόσο θέλει ένας κόμβος για να επιστρέψει, με και χωρίς snapshots, με τον δίσκο του και με άδειο
+./bench.sh all            # όλα
+```
+
+Το script ξεκινά δικά του clusters σε άλλες θύρες και σε δικό του φάκελο (`bench/run`), οπότε δεν πειράζει τα δεδομένα σου. Σταμάτησε όμως πρώτα το δικό σου cluster, γιατί θα έπαιρνε CPU από τη μέτρηση. Κάθε γραμμή που τυπώνει γράφεται και σε CSV στο `bench/`. Θέλει Linux (ή WSL2), όπως το `cluster.sh`. Οι επιλογές (`NODES`, `CLIENTS`, `TIME`, `ENTRIES`, `REPEAT`) είναι στην αρχή του αρχείου.
+
+Κάθε client είναι ένα thread που στέλνει μια εντολή, περιμένει την απάντηση και στέλνει την επόμενη. Ο φόρτος αυξάνεται μόνο με περισσότερους clients. Πριν από την πρώτη μέτρηση υπάρχει ζέσταμα 5 s που δεν μετριέται, γιατί μια κρύα JVM είναι πολύ πιο αργή.
+
+---
+
 ## Γνωστοί περιορισμοί (τρέχουσα φάση)
 
 - Τα μέλη του cluster ορίζονται στην εκκίνηση και δεν αλλάζουν όσο τρέχει (δεν υλοποιείται αλλαγή μελών).
@@ -548,16 +600,16 @@ java -cp target/classes gr.uop.ds.raft.LinearizabilityChecker logs/history.csv
 - Το `cluster.sh` θέλει bash, `setsid` και `mkfifo` (Linux, ή WSL2 στα Windows). Στο macOS λείπει το `setsid`. Εκεί, και στα Windows χωρίς WSL2, οι κόμβοι ξεκινούν με Docker ή με την εκτέλεση χωρίς script.
 - Με το `partition.sh`, οι κόμβοι του δεύτερου δικτύου δεν φαίνονται στο dashboard όσο κρατά η διαμέριση.
 - Η πρώτη εκλογή μετά από restart ενός κόμβου είναι ~100 ms πιο αργή (ο κώδικας του gRPC τρέχει για πρώτη φορά στο JVM).
-- Δεν υπάρχουν snapshots / log compaction: το `log.bin` μεγαλώνει συνέχεια και ξαναγράφεται ολόκληρο στον δίσκο.
+- Το snapshot γράφεται ενώ ο κόμβος κρατά το lock του, άρα για λίγα ms δεν κάνει τίποτα άλλο. Με μεγάλο KvStore η παύση μεγαλώνει (η διάρκεια γράφεται στο log κάθε snapshot).
 - Αν αλλοιωθεί μια εγγραφή πριν από το τέλος του `log.bin`, ο κόμβος δεν ξεκινά, γιατί η εγγραφή μπορεί να ήταν committed. Δεν υπάρχει αυτόματη ανάκτηση από τους άλλους κόμβους: χρειάζεται παρέμβαση.
-- Οι client sessions κρατιούνται στη μνήμη και δεν λήγουν ποτέ.
+- Οι client sessions δεν λήγουν ποτέ, άρα μεγαλώνουν μαζί τους και τα snapshots.
 - Χωρίς πλειοψηφία (2 από τους 3 ή 3 από τους 5 κόμβους σε σφάλμα) το cluster σταματά να απαντά: διαλέγει συνέπεια αντί για διαθεσιμότητα, όπως προβλέπει ο Raft.
 
 ## Επόμενα βήματα
 
 1. Ξανά οι μετρήσεις με `FAULT delay`, που από το `b7904c3` καθυστερεί και τα εξερχόμενα RPC.
-2. Snapshots και log compaction.
-3. Benchmarks με 3/5/7 κόμβους, ταυτόχρονους clients και αυξανόμενο φόρτο.
+2. Οι τελικές μετρήσεις με το `bench.sh` για το κείμενο της πτυχιακής.
+3. Το κείμενο της πτυχιακής.
 
 ---
 

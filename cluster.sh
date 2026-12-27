@@ -14,19 +14,22 @@
 #                                   prints the answer of the node and returns
 #   ./cluster.sh logs [name]        follow the logs of one node, or of all (Ctrl+C stops following)
 #   ./cluster.sh clean              stop every node and delete data/ and logs/: a brand new cluster
+#   ./cluster.sh clean-bench        delete bench/ with all the measurements
 #   ./cluster.sh build              only compile (mvn compile and the classpath file), start nothing
 #
 # The log.bin of a node, to test the CRC:
-#   ./cluster.sh entries <name>     every entry of data/<name>/log.bin and if its CRC is right
+#   ./cluster.sh entries <name>     every entry of data/<name>/log.bin and if its CRC is right,
+#                                   and what its snapshot.bin holds
 #   ./cluster.sh damage <name> <n|last>
 #                                   stop the node and change one bit of entry n (or of the last one);
 #                                   then ./cluster.sh start <name> shows what the node does with it
-#   ./cluster.sh reset-log <name>   stop the node and move its log.bin to log.bin.damaged; it starts
-#                                   with an empty log and gets every entry again from the leader
+#   ./cluster.sh reset-log <name>   stop the node and move its log.bin and snapshot.bin to *.damaged; it starts
+#                                   with nothing and gets everything again from the leader
 #
 # Extra settings:
 #   CONF=cluster7.conf ./cluster.sh start                 another cluster file
 #   RAFT_OPTS="-Draft.heartbeat=100 -Draft.prevote=false" ./cluster.sh start
+#   RAFT_OPTS="-Draft.heartbeat=100 -Draft.snapshotEvery=20" ./cluster.sh start     a snapshot every 20 entries
 #   JAVA_OPTS="-Xmx384m -XX:+UseSerialGC" ./cluster.sh start
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -207,6 +210,9 @@ case "${1:-}" in
     stop_all
     rm -rf data logs "$STATE"
     echo "deleted data/ and logs/: the next start is a brand new cluster" ;;
+  clean-bench)
+    rm -rf bench
+    echo "deleted bench/ with all the measurements" ;;
   build)
     build
     echo "build OK" ;;
@@ -225,9 +231,13 @@ case "${1:-}" in
     known "$2" || { echo "$2 is not in $CONF: $(names | tr '\n' ' ')"; exit 1; }
     stop_node "$2"
     # safe only while the other nodes have the entries; state.txt stays, so the node keeps its term and vote
-    if [ -f "data/$2/log.bin" ]; then
-      mv "data/$2/log.bin" "data/$2/log.bin.damaged"
-      echo "data/$2/log.bin is now log.bin.damaged:  ./cluster.sh start $2"
+    # both files or none: a log that starts at entry 101 is useless without the snapshot of the first 100
+    moved=""
+    for file in log.bin snapshot.bin; do
+      if [ -f "data/$2/$file" ]; then mv "data/$2/$file" "data/$2/$file.damaged"; moved="$moved $file"; fi
+    done
+    if [ -n "$moved" ]; then
+      echo "data/$2: moved$moved to *.damaged:  ./cluster.sh start $2"
     else
       echo "data/$2 has no log.bin"
     fi ;;

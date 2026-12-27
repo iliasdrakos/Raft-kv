@@ -136,4 +136,30 @@ class KvStoreTest {
         assertFalse(kv.isDuplicate("c1", 3));
         assertFalse(kv.isDuplicate("", 1));
     }
+
+    @Test
+    void snapshotBringsBackTheKeysAndForgetsTheRest() throws Exception {
+        KvStore old = new KvStore();
+        old.apply("PUT x 5");
+        old.apply("PUT msg hello world");
+        KvStore kv = new KvStore();
+        kv.apply("PUT z 1");   // not in the snapshot, so it must go
+        kv.restore(old.toBytes());
+        assertEquals("5", kv.get("x"));
+        assertEquals("hello world", kv.get("msg"));
+        assertNull(kv.get("z"));
+        assertEquals(2, kv.size());
+    }
+
+    @Test
+    void snapshotKeepsTheSessions() throws Exception {
+        KvStore old = new KvStore();
+        old.apply("c1", 7, "INCR n");
+        KvStore kv = new KvStore();
+        kv.restore(old.toBytes());
+        // the retry comes after the snapshot, it gets the old answer and does not count again
+        assertEquals("1", kv.apply("c1", 7, "INCR n"));
+        assertEquals("1", kv.get("n"));
+        assertEquals("2", kv.apply("c1", 8, "INCR n"));
+    }
 }

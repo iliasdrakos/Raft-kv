@@ -13,6 +13,8 @@ import gr.uop.ds.raft.proto.AppendResponse;
 import gr.uop.ds.raft.proto.CommandRequest;
 import gr.uop.ds.raft.proto.CommandResponse;
 import gr.uop.ds.raft.proto.LogEntry;
+import gr.uop.ds.raft.proto.SnapshotRequest;
+import gr.uop.ds.raft.proto.SnapshotResponse;
 import gr.uop.ds.raft.proto.VoteRequest;
 import gr.uop.ds.raft.proto.VoteResponse;
 
@@ -56,6 +58,9 @@ public class NodeLogger {
     private final String tag;   // our id, padded to the longest id of the cluster
     private final boolean color = !"false".equalsIgnoreCase(System.getProperty("raft.color"));
     private volatile boolean verbose = Boolean.getBoolean("raft.verbose");
+    // -Draft.quiet=true prints only elections, peers, errors and the disk, not a line for every command.
+    // For the benchmarks, printing costs more than the work of Raft
+    private final boolean quiet = Boolean.getBoolean("raft.quiet");
 
     /** One line of the log as data, for the dashboard's timeline. */
     public record Event(long seq, long timeMs, String time, String kind, long term, String role, String message) { }
@@ -85,6 +90,7 @@ public class NodeLogger {
     }
 
     public void log(Kind kind, long term, RaftNode.Role role, String message) {
+        if (quiet && !TIMELINE.contains(kind) && kind != Kind.DISK) return;
         LocalTime now = LocalTime.now();
         if (TIMELINE.contains(kind)) remember(now, kind, term, role, message);
         String header = String.format("%s [%s|T%-2d|%-9s] %s",
@@ -131,6 +137,19 @@ public class NodeLogger {
 
     public static String fmt(AppendResponse r) {
         return "AppendResponse{term=" + r.getTerm() + ", success=" + r.getSuccess() + "}";
+    }
+
+    public static String fmt(SnapshotRequest r) {
+        return "InstallSnapshot{term=" + r.getTerm()
+                + ", leader=" + r.getLeaderId()
+                + ", up to " + r.getLastIncludedIndex() + "/t" + r.getLastIncludedTerm()
+                + ", bytes " + r.getOffset() + "-" + (r.getOffset() + r.getData().size())
+                + (r.getDone() ? " (the last piece)" : "") + "}";
+    }
+
+    public static String fmt(SnapshotResponse r) {
+        return "SnapshotResponse{term=" + r.getTerm() + ", installed=" + r.getInstalled()
+                + ", nextOffset=" + r.getNextOffset() + "}";
     }
 
     public static String fmt(LogEntry e) {
